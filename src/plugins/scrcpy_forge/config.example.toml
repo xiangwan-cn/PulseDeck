@@ -1,5 +1,6 @@
 # Building with `--features scrcpy-forge` creates config.d/90-scrcpy-forge.toml
-# when no `scrcpy-forge` page exists. This file is a standalone module that can
+# when no `scrcpy-forge` page exists. ScrcpyForge API v2 is required.
+# This file is a standalone module that can
 # be copied there to customize every option explicitly.
 
 schema_version = 4
@@ -12,7 +13,7 @@ order = 25
 kind = "scrcpy-forge"
 
 [pages.plugin]
-api_url = "http://127.0.0.1:27180/api/v1"
+api_url = "http://127.0.0.1:27180/api/v2"
 # Remote API URLs require HTTPS and a token in this environment variable.
 auth_token_env = "SCRCPYFORGE_AUTH_TOKEN"
 daemon_program = "forge-daemon"
@@ -28,7 +29,6 @@ preview_height = 180
 [pages.plugin.endpoints]
 health = "health"
 shutdown = "shutdown"
-devices = "devices"
 connect = "devices/connect"
 pairing_services = "devices/pairing-services"
 pair = "devices/pair"
@@ -38,15 +38,11 @@ preview_mode = "sessions/{serial}/preview-mode"
 preview_stream = "sessions/{serial}/preview"
 device_preview = "devices/{serial}/screenshot"
 session_preview = "sessions/{serial}/frame.jpg"
-session_metrics = "sessions/{serial}/metrics"
 metrics = "metrics"
-tasks = "scripts"
-task_runs = "scripts/runs"
-sessions = "sessions"
-session_start = "sessions/{serial}/start"
 task_run = "scripts/run-named"
 task_stop = "scripts/devices/{serial}/stop"
-profile = "sessions/{serial}/{kind}"
+capture_profile = "sessions/{serial}/capture-profile"
+preview_profile = "sessions/{serial}/preview-profile"
 
 [[pages.plugin.cards]]
 role = "backend"

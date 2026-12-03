@@ -51,13 +51,14 @@ impl Gate {
 }
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
-    ScriptProfile,
+    CaptureProfile,
     PreviewProfile,
     PreviewMode,
 }
 
 pub(super) struct Choice {
     pub widget: DropDown,
+    kind: Kind,
     values: Vec<&'static str>,
     updating: Cell<bool>,
     own_busy: Cell<bool>,
@@ -74,6 +75,10 @@ impl Choice {
         gate: Rc<Gate>,
     ) -> Rc<Self> {
         let (labels, values) = match kind {
+            Kind::CaptureProfile => (
+                vec!["采集档位：节能", "采集档位：均衡", "采集档位：实时"],
+                vec!["eco", "balanced", "realtime"],
+            ),
             Kind::PreviewMode => (
                 vec!["预览：关闭", "预览：五秒", "预览：实时"],
                 vec!["off", "five_seconds", "realtime"],
@@ -87,21 +92,13 @@ impl Choice {
                 ],
                 vec!["auto", "eco", "balanced", "realtime"],
             ),
-            Kind::ScriptProfile => (
-                vec![
-                    "脚本档位：自动",
-                    "脚本档位：节能",
-                    "脚本档位：均衡",
-                    "脚本档位：实时",
-                ],
-                vec!["auto", "eco", "balanced", "realtime"],
-            ),
         };
         let widget = DropDown::from_strings(&labels);
         widget.update_property(&[gtk::accessible::Property::Label(labels[0])]);
         widget.set_sensitive(false);
         let choice = Rc::new(Self {
             widget,
+            kind,
             values,
             updating: Cell::new(false),
             own_busy: Cell::new(false),
@@ -120,15 +117,16 @@ impl Choice {
                 if let Some(status)=status.upgrade(){status.set_text("正在切换…");}
                 let epoch=context.epoch.get();let route_epoch=choice.gate.generation.get();let lease=context.runtime.begin_interaction(Duration::from_secs(45));let client=context.client.clone();let token=context.cancellation.clone();let target=target.clone();
                 let task=context.handle.spawn(async move {tokio::select!{_=token.cancelled()=>None,result=async {
-                    // A preference change does not create a new capture session
-                    // (particularly when selecting preview Off).
-                    match kind {Kind::ScriptProfile=>client.set_script_profile(&target,value).await,Kind::PreviewProfile=>client.set_preview_profile(&target,value).await,Kind::PreviewMode=>client.set_preview_mode(&target,value).await}
+                    // Only changing the capture preset rebuilds the session.
+                    match kind {Kind::CaptureProfile=>client.set_capture_profile(&target,value).await,Kind::PreviewProfile=>client.set_preview_profile(&target,value).await,Kind::PreviewMode=>client.set_preview_mode(&target,value).await}
                 }=>Some(result)}});
                 let weak=Rc::downgrade(&choice);let status=status.clone();let context=context.clone();let gate=choice.gate.clone();
                 glib::MainContext::default().spawn_local(async move {
                     let _lease=lease;let result=task.await;gate.end();
                     let Some(choice)=weak.upgrade() else {return;};choice.own_busy.set(false);
-                    if context.epoch.get()==epoch&&context.available.get()&&gate.generation.get()==route_epoch{match result {
+                    // A capture switch itself changes the session ID. The
+                    // card and gate still belong to the same physical device.
+                    if context.epoch.get()==epoch&&context.available.get()&&(matches!(kind,Kind::CaptureProfile)||gate.generation.get()==route_epoch){match result {
                         Ok(Some(Ok(())))=>{choice.confirmed.set(selected);if let Some(status)=status.upgrade(){status.set_text("已切换");}},
                         Ok(Some(Err(error)))=>{choice.restore();if let Some(status)=status.upgrade(){status.set_text(&format!("切换失败：{error}"));}},
                         _=>choice.restore(),
@@ -145,7 +143,10 @@ impl Choice {
         self.updating.set(false);
     }
     pub fn update(&self, value: Option<&str>, allowed: bool) {
-        self.allowed.set(allowed && value.is_some());
+        // Keep the capture selector usable when a preset cannot start. The
+        // user can explicitly choose a lower preset without an active session.
+        self.allowed
+            .set(allowed && (matches!(self.kind, Kind::CaptureProfile) || value.is_some()));
         if !self.own_busy.get() {
             self.confirmed.set(
                 value
@@ -176,9 +177,9 @@ pub(super) struct Scripts {
     online: Cell<bool>,
     allowed: Cell<bool>,
     can_start: Cell<bool>,
-    has_session: Cell<bool>,
     own_busy: Cell<bool>,
-    profile: Rc<Choice>,
+    capture: Label,
+    capture_choice: Rc<Choice>,
     gate: Rc<Gate>,
 }
 impl Scripts {
@@ -203,18 +204,26 @@ impl Scripts {
         feedback.set_max_width_chars(24);
         feedback.set_visible(false);
         root.append(&feedback);
-        let profile_status = Label::new(None);
-        profile_status.set_wrap(true);
-        profile_status.set_max_width_chars(20);
-        let profile = Choice::new(
+        let capture = Label::new(Some("采集档位 · 待连接"));
+        capture.set_wrap(true);
+        capture.set_max_width_chars(22);
+        capture.add_css_class("dim-label");
+        let capture_feedback = Label::new(None);
+        capture_feedback.set_wrap(true);
+        capture_feedback.set_max_width_chars(22);
+        let capture_choice = Choice::new(
             target,
-            Kind::ScriptProfile,
-            &profile_status,
+            Kind::CaptureProfile,
+            &capture_feedback,
             context,
             gate.clone(),
         );
-        root.append(&profile.widget);
-        root.append(&profile_status);
+        capture_choice
+            .widget
+            .set_tooltip_text(Some("切换采集档位会重建会话；请先停止脚本。"));
+        root.append(&capture_choice.widget);
+        root.append(&capture);
+        root.append(&capture_feedback);
         let scripts = Rc::new(Self {
             root,
             name,
@@ -227,9 +236,9 @@ impl Scripts {
             online: Cell::new(false),
             allowed: Cell::new(false),
             can_start: Cell::new(false),
-            has_session: Cell::new(false),
             own_busy: Cell::new(false),
-            profile,
+            capture,
+            capture_choice,
             gate,
         });
         scripts.button.connect_clicked({
@@ -237,15 +246,17 @@ impl Scripts {
             move |_|{
                 let Some(s)=weak.upgrade() else{return;};let stopping=s.running.get();
                 if !s.allowed.get()||(!stopping&&!s.can_start.get())||!s.gate.begin(&context){return;}
-                let selected=s.names.borrow().get(s.combo.selected() as usize).cloned();let has_session=s.has_session.get();s.own_busy.set(true);s.set_button();s.show_feedback("处理中…");
-                let epoch=context.epoch.get();let route_epoch=s.gate.generation.get();let lease=context.runtime.begin_interaction(Duration::from_secs(65));let client=context.client.clone();let token=context.cancellation.clone();let target=target.clone();
+                let selected=s.names.borrow().get(s.combo.selected() as usize).cloned();s.own_busy.set(true);s.set_button();s.show_feedback("处理中…");
+                let epoch=context.epoch.get();let lease=context.runtime.begin_interaction(Duration::from_secs(65));let client=context.client.clone();let token=context.cancellation.clone();let target=target.clone();
                 let task=context.handle.spawn(async move{tokio::select!{_=token.cancelled()=>None,result=async{
-                    if stopping{client.stop_script(&target).await}else if let Some(script)=selected{if !has_session{client.start_session(&target).await?;}client.run_script(&target,&script).await}else{anyhow::bail!("未选择脚本")}
+                    // The daemon reads the script's geometry before opening
+                    // its session; don't create a redundant preset capture.
+                    if stopping{client.stop_script(&target).await}else if let Some(script)=selected{client.run_script(&target,&script).await}else{anyhow::bail!("未选择脚本")}
                 }=>Some(result)}});
                 let weak=Rc::downgrade(&s);let context=context.clone();let gate=s.gate.clone();
                 glib::MainContext::default().spawn_local(async move{
                     let _lease=lease;let result=task.await;gate.end();let Some(s)=weak.upgrade() else{return;};s.own_busy.set(false);
-                    if context.epoch.get()==epoch&&context.available.get()&&gate.generation.get()==route_epoch{match result{
+                    if context.epoch.get()==epoch&&context.available.get(){match result{
                         Ok(Some(Ok(())))=>{s.running.set(!stopping);s.show_feedback("");s.status.set_text("请求已提交，正在同步…");},
                         Ok(Some(Err(error)))=>s.show_feedback(&format!("操作失败：{error}")),_=>s.show_feedback("操作已取消"),
                     }}
@@ -274,26 +285,49 @@ impl Scripts {
     pub fn unavailable(&self) {
         self.allowed.set(false);
         self.can_start.set(false);
-        self.profile.unavailable();
+        self.capture.set_text("采集档位 · 待同步");
+        self.capture_choice.unavailable();
         self.set_button();
         self.status.set_text("服务不可用，状态待同步");
     }
     pub fn update(&self, device: &Device, snapshot: &Snapshot) {
         let session = snapshot.session(device);
-        let has_session = snapshot.has_session(device);
         self.online.set(device.online());
-        self.has_session.set(has_session);
         self.name
             .set_text(device.model.as_deref().unwrap_or(&device.serial));
         self.name.set_tooltip_text(Some(&device.serial));
-        self.profile.update(
-            session.map(|s| s.profile.as_str()),
-            device.online() && has_session && snapshot.sessions_available,
-        );
         let active = snapshot
             .runs
             .iter()
             .find(|r| r.running && r.matches_device(device) && r.matches_session(session));
+        let script_running = session.is_some_and(|s| s.script_active)
+            || snapshot
+                .runs
+                .iter()
+                .any(|r| r.running && r.matches_device(device));
+        if let Some(session) = session {
+            self.capture.set_text(&format!(
+                "{} · {} FPS{}",
+                session.capture.size_label(),
+                session.capture.max_fps,
+                if script_running {
+                    "（运行中锁定）"
+                } else {
+                    ""
+                }
+            ));
+        } else if device.online() && snapshot.sessions_available && snapshot.runs_available {
+            self.capture.set_text("未开始采集 · 可选择档位");
+        } else {
+            self.capture.set_text("采集档位 · 待连接");
+        }
+        self.capture_choice.update(
+            session.map(|s| s.capture.profile.as_str()),
+            device.online()
+                && snapshot.sessions_available
+                && snapshot.runs_available
+                && !script_running,
+        );
         self.allowed
             .set(snapshot.runs_available && snapshot.sessions_available);
         self.can_start

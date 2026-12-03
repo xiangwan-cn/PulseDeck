@@ -19,22 +19,14 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 #[derive(Clone, Debug, Deserialize)]
 pub struct Device {
     pub serial: String,
-    #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
     pub aliases: Vec<String>,
     pub state: String,
     pub model: Option<String>,
-    #[serde(default)]
-    pub wireless: bool,
 }
 impl Device {
     pub fn key(&self) -> &str {
-        if self.device_id.is_empty() {
-            &self.serial
-        } else {
-            &self.device_id
-        }
+        &self.device_id
     }
     pub fn online(&self) -> bool {
         self.state == "device"
@@ -97,36 +89,22 @@ fn endpoint_equal(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
         || matches!((a.parse::<std::net::SocketAddr>(),b.parse::<std::net::SocketAddr>()),(Ok(x),Ok(y)) if x==y)
 }
-fn endpoint_host(endpoint: &str) -> &str {
-    endpoint
-        .rsplit_once(':')
-        .map_or(endpoint, |(host, _)| host)
-        .trim_matches(['[', ']'])
-}
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct ScriptRun {
     pub serial: String,
-    #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
     pub session_id: String,
     pub name: Option<String>,
     pub running: bool,
-    #[serde(default)]
     pub stalled: bool,
     pub error: Option<String>,
 }
 impl ScriptRun {
     pub fn matches_device(&self, device: &Device) -> bool {
-        if self.device_id.is_empty() {
-            self.serial == device.serial
-        } else {
-            self.device_id == device.key()
-        }
+        self.device_id == device.key()
     }
     pub fn matches_session(&self, session: Option<&SessionState>) -> bool {
-        self.session_id.is_empty() || session.is_some_and(|s| s.session_id == self.session_id)
+        session.is_some_and(|s| s.session_id == self.session_id)
     }
 }
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -134,37 +112,60 @@ pub struct SessionMetrics {
     pub decoded_fps: f64,
     pub preview_fps: f64,
     pub script_fps: f64,
-    #[serde(default)]
     pub latest_frame_age_ms: f64,
     pub average_script_ms: f64,
     pub script_p50_ms: f64,
     pub script_p95_ms: f64,
     pub dropped_script_frames: u64,
-    pub profile: String,
+    pub script_rescans: u64,
     pub preview_profile: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct CaptureState {
+    pub profile: String,
+    pub short_edge: Option<u32>,
+    pub max_size: u32,
+    pub script_size_override: bool,
+    pub max_fps: u32,
+    pub bit_rate: u32,
+}
+impl CaptureState {
+    pub fn size_label(&self) -> String {
+        let size = if let Some(size) = self.short_edge {
+            format!("短边 {size}P")
+        } else if self.max_size == 0 {
+            "原机分辨率".into()
+        } else {
+            format!("最长边 {}", self.max_size)
+        };
+        if self.script_size_override {
+            format!("脚本指定 · {size}")
+        } else {
+            size
+        }
+    }
+    fn valid(&self) -> bool {
+        matches!(self.profile.as_str(), "eco" | "balanced" | "realtime")
+            && self.short_edge.is_none_or(|v| (240..=8192).contains(&v))
+            && (self.max_size == 0 || (240..=8192).contains(&self.max_size))
+            && (1..=120).contains(&self.max_fps)
+            && (100_000..=50_000_000).contains(&self.bit_rate)
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct SessionState {
     pub serial: String,
-    #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
     pub session_id: String,
-    pub profile: String,
+    pub capture: CaptureState,
+    pub script_active: bool,
     pub preview_profile: String,
     pub preview_mode: String,
 }
 impl SessionState {
     pub fn key(&self) -> &str {
-        if self.device_id.is_empty() {
-            &self.serial
-        } else {
-            &self.device_id
-        }
+        &self.device_id
     }
-}
-fn default_true() -> bool {
-    true
 }
 #[derive(Deserialize)]
 struct StateResponse {
@@ -172,17 +173,18 @@ struct StateResponse {
     scripts: Vec<String>,
     runs: Vec<ScriptRun>,
     sessions: Vec<SessionState>,
-    #[serde(default = "default_true")]
     script_catalog_available: bool,
-    #[serde(default)]
-    includes_recent_runs: bool,
+}
+#[derive(Deserialize)]
+struct PairResponse {
+    devices: Vec<Device>,
+    connected: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub devices: Vec<Device>,
     pub scripts: Vec<String>,
     pub runs: Vec<ScriptRun>,
-    pub sessions: Vec<String>,
     pub session_states: HashMap<String, SessionState>,
     pub scripts_available: bool,
     pub runs_available: bool,
@@ -190,12 +192,10 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn session(&self, device: &Device) -> Option<&SessionState> {
-        self.session_states
-            .get(device.key())
-            .or_else(|| self.session_states.get(&device.serial))
+        self.session_states.get(device.key())
     }
     pub fn has_session(&self, device: &Device) -> bool {
-        self.session(device).is_some() || self.sessions.iter().any(|s| s == &device.serial)
+        self.session(device).is_some()
     }
     pub fn partial(&self) -> bool {
         !self.scripts_available || !self.runs_available || !self.sessions_available
@@ -354,6 +354,25 @@ async fn response_bytes_limited(
     }
     Ok(bytes::Bytes::from(bytes))
 }
+#[derive(Clone, Debug)]
+pub struct HealthInfo {
+    pub web_url: Option<String>,
+}
+
+fn validated_web_url(value: &str) -> Option<String> {
+    if value.len() > 2048 {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/")
+        .then(|| url.to_string())
+}
 impl Client {
     pub fn new(config: &PageConfig) -> anyhow::Result<Self> {
         config.validate().map_err(anyhow::Error::msg)?;
@@ -407,14 +426,25 @@ impl Client {
         let r = send_checked(self.http.get(self.url(path)), label).await?;
         json_limited(r, label, MAX_METADATA_BYTES).await
     }
-    pub async fn healthy(&self) -> bool {
+    pub async fn health_info(&self) -> Option<HealthInfo> {
         #[derive(Deserialize)]
         struct Health {
             status: String,
+            web_url: String,
         }
-        self.get_json::<Health>(&self.endpoints.health, "health")
+        let health = self
+            .get_json::<Health>(&self.endpoints.health, "health")
             .await
-            .is_ok_and(|h| h.status == "ok")
+            .ok()?;
+        if health.status != "ok" {
+            return None;
+        }
+        Some(HealthInfo {
+            web_url: validated_web_url(&health.web_url),
+        })
+    }
+    pub async fn healthy(&self) -> bool {
+        self.health_info().await.is_some()
     }
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let result = send_checked(
@@ -485,24 +515,14 @@ impl Client {
         )
         .await;
         self.invalidate_metadata().await;
-        let response = response?;
-        let confirmed = response
-            .headers()
-            .get("x-scrcpyforge-connected")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<bool>().ok());
-        let devices: Vec<Device> = json_limited(response, "pair", MAX_METADATA_BYTES).await?;
-        Ok(confirmed.unwrap_or_else(|| {
-            devices.iter().any(|d| {
-                d.online()
-                    && (d.wireless || !d.aliases.is_empty())
-                    && std::iter::once(&d.serial).chain(d.aliases.iter()).any(|a| {
-                        wireless_endpoint_valid(a)
-                            && endpoint_host(a).eq_ignore_ascii_case(endpoint_host(endpoint))
-                    })
-            })
-        }))
+        let paired: PairResponse = json_limited(response?, "pair", MAX_METADATA_BYTES).await?;
+        anyhow::ensure!(
+            paired.devices.len() <= MAX_SERVICE_DEVICES,
+            "SF device list exceeds supported collection limit"
+        );
+        Ok(paired.connected)
     }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
@@ -515,8 +535,8 @@ impl Client {
         *self.metadata.lock().await = None;
         *self.previews.lock().await = PreviewCache::default();
     }
-    /// Fast, coherent metadata response. A legacy or partially failed API may
-    /// still supply the healthy fields; never make previews wait for metadata.
+    /// The v2 aggregate state is the sole source of metadata. It can report
+    /// catalogue health independently; never mix different API snapshots.
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         let revision = self.revision();
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -548,19 +568,10 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             let state: StateResponse = json_limited(response, "state", MAX_METADATA_BYTES).await?;
-            let latest_runs = if !state.includes_recent_runs {
-                self.get_json::<Vec<ScriptRun>>(&self.endpoints.task_runs, "task_runs")
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            let sessions = state.sessions.iter().map(|s| s.serial.clone()).collect();
             let mut result = Snapshot {
                 devices: state.devices,
                 scripts: state.scripts,
-                runs: latest_runs.unwrap_or(state.runs),
-                sessions,
+                runs: state.runs,
                 session_states: state
                     .sessions
                     .into_iter()
@@ -571,41 +582,10 @@ impl Client {
                 sessions_available: true,
             };
             normalize_snapshot(&mut result)?;
-            // A legacy state ETag does not cover its separate recent-run list.
-            Ok((result, etag.filter(|_| state.includes_recent_runs)))
+            Ok((result, etag))
         }
         .await;
-        let (value, etag) = match primary {
-            Ok(result) => result,
-            Err(error) => {
-                if service_status(&error) == Some(401) || service_status(&error) == Some(403) {
-                    return Err(error);
-                }
-                let previous = prior.map(|c| c.value.clone()).unwrap_or_default();
-                let (devices, scripts, runs, sessions) = tokio::join!(
-                    self.get_json::<Vec<Device>>(&self.endpoints.devices, "devices"),
-                    self.get_json::<Vec<String>>(&self.endpoints.tasks, "tasks"),
-                    self.get_json::<Vec<ScriptRun>>(&self.endpoints.task_runs, "task_runs"),
-                    self.get_json::<Vec<String>>(&self.endpoints.sessions, "sessions")
-                );
-                let scripts_available = scripts.is_ok();
-                let runs_available = runs.is_ok();
-                let sessions_available = sessions.is_ok();
-                let mut snapshot = Snapshot {
-                    devices: devices?,
-                    scripts: scripts.unwrap_or(previous.scripts),
-                    runs: runs.unwrap_or(previous.runs),
-                    sessions: sessions.unwrap_or(previous.sessions),
-                    // Legacy endpoints cannot assert current mode/profile. Do not reuse stale control state.
-                    session_states: HashMap::new(),
-                    scripts_available,
-                    runs_available,
-                    sessions_available,
-                };
-                normalize_snapshot(&mut snapshot)?;
-                (snapshot, None)
-            }
-        };
+        let (value, etag) = primary?;
         if self.epoch.load(Ordering::Acquire) == epoch {
             *cache = Some(CachedMetadata {
                 fetched_at: Instant::now(),
@@ -621,40 +601,12 @@ impl Client {
         if devices.is_empty() {
             return HashMap::new();
         }
-        let mut result = match self
+        let mut result = self
             .get_json::<HashMap<String, SessionMetrics>>(&self.endpoints.metrics, "metrics")
             .await
-        {
-            Ok(metrics) => metrics,
-            Err(error) if matches!(service_status(&error), Some(404 | 405)) => {
-                use futures_util::StreamExt;
-                let mut pending = futures_util::stream::iter(devices.iter().cloned())
-                    .map(|device| async move {
-                        let metrics = self
-                            .get_json::<SessionMetrics>(
-                                &self.endpoint(&self.endpoints.session_metrics, device.key()),
-                                "session_metrics",
-                            )
-                            .await
-                            .ok()?;
-                        Some((device.key().to_owned(), metrics))
-                    })
-                    .buffer_unordered(4);
-                let deadline = tokio::time::sleep(Duration::from_secs(4));
-                tokio::pin!(deadline);
-                let mut metrics = HashMap::new();
-                loop {
-                    tokio::select! {_=&mut deadline=>break,result=pending.next()=>match result{Some(Some((key,value)))=>{metrics.insert(key,value);},Some(None)=>{},None=>break}}
-                }
-                metrics
-            }
-            Err(_) => HashMap::new(),
-        };
+            .unwrap_or_default();
         result.retain(|serial, m| {
-            devices
-                .iter()
-                .any(|d| d.serial == *serial || d.key() == serial)
-                && validate_session_metrics(m).is_ok()
+            devices.iter().any(|d| d.key() == serial) && validate_session_metrics(m).is_ok()
         });
         result
     }
@@ -759,21 +711,11 @@ impl Client {
         self.invalidate_metadata().await;
         result
     }
-    pub async fn start_session(&self, target: &str) -> anyhow::Result<()> {
-        self.mutate(
-            self.http
-                .post(self.url(&self.endpoint(&self.endpoints.session_start, target)))
-                .timeout(Duration::from_secs(40))
-                .json(&serde_json::json!({})),
-            "session_start",
-        )
-        .await
-    }
     pub async fn run_script(&self, target: &str, name: &str) -> anyhow::Result<()> {
         self.mutate(
             self.http
                 .post(self.url(&self.endpoints.task_run))
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(60))
                 .json(&RunNamed {
                     serial: target,
                     name,
@@ -826,16 +768,34 @@ impl Client {
         )
         .await
     }
-    pub async fn set_script_profile(&self, target: &str, profile: &str) -> anyhow::Result<()> {
-        self.set_profile(target, "script-profile", profile).await
+    pub async fn set_capture_profile(&self, target: &str, profile: &str) -> anyhow::Result<()> {
+        let path = self.endpoint(&self.endpoints.capture_profile, target);
+        self.mutate(
+            self.http
+                .post(self.url(&path))
+                .timeout(Duration::from_secs(45))
+                .json(&serde_json::json!({"profile":profile})),
+            "capture-profile",
+        )
+        .await
     }
     pub async fn set_preview_profile(&self, target: &str, profile: &str) -> anyhow::Result<()> {
-        self.set_profile(target, "preview-profile", profile).await
+        self.set_profile(
+            target,
+            &self.endpoints.preview_profile,
+            "preview-profile",
+            profile,
+        )
+        .await
     }
-    async fn set_profile(&self, target: &str, kind: &str, profile: &str) -> anyhow::Result<()> {
-        let path = self
-            .endpoint(&self.endpoints.profile, target)
-            .replace("{kind}", kind);
+    async fn set_profile(
+        &self,
+        target: &str,
+        endpoint: &str,
+        kind: &str,
+        profile: &str,
+    ) -> anyhow::Result<()> {
+        let path = self.endpoint(endpoint, target);
         self.mutate(
             self.http
                 .post(self.url(&path))
@@ -844,15 +804,6 @@ impl Client {
         )
         .await
     }
-}
-fn service_status(error: &anyhow::Error) -> Option<u16> {
-    error.downcast_ref::<ServiceError>().and_then(|e| {
-        if let ServiceError::Status { status, .. } = e {
-            Some(*status)
-        } else {
-            None
-        }
-    })
 }
 fn valid_target(value: &str) -> bool {
     !value.trim().is_empty()
@@ -875,10 +826,7 @@ fn normalize_snapshot(snapshot: &mut Snapshot) -> anyhow::Result<()> {
         snapshot.runs.truncate(MAX_SERVICE_RUNS);
         snapshot.runs_available = false;
     }
-    if snapshot.sessions.len() > MAX_SERVICE_SESSIONS
-        || snapshot.session_states.len() > MAX_SERVICE_SESSIONS
-    {
-        snapshot.sessions.truncate(MAX_SERVICE_SESSIONS);
+    if snapshot.session_states.len() > MAX_SERVICE_SESSIONS {
         snapshot.session_states.clear();
         snapshot.sessions_available = false;
     }
@@ -903,27 +851,26 @@ fn normalize_snapshot(snapshot: &mut Snapshot) -> anyhow::Result<()> {
     snapshot.scripts.retain(|s| valid_target(s));
     snapshot.scripts.sort();
     snapshot.scripts.dedup();
-    snapshot.sessions.retain(|s| valid_target(s));
-    snapshot.sessions.sort();
-    snapshot.sessions.dedup();
+    let runs_count = snapshot.runs.len();
     snapshot.runs.retain(|r| {
-        valid_target(&r.serial)
-            && r.device_id.len() <= MAX_SERVICE_TEXT_BYTES
-            && r.session_id.len() <= MAX_SERVICE_TEXT_BYTES
+        valid_target(&r.serial) && valid_target(&r.device_id) && valid_target(&r.session_id)
     });
+    snapshot.runs_available &= snapshot.runs.len() == runs_count;
     snapshot.runs.sort_by(|a, b| {
         b.running
             .cmp(&a.running)
             .then_with(|| a.serial.cmp(&b.serial))
     });
+    let sessions_count = snapshot.session_states.len();
     snapshot.session_states.retain(|_, s| {
         valid_target(&s.serial)
             && valid_target(s.key())
-            && s.session_id.len() <= MAX_SERVICE_TEXT_BYTES
-            && s.profile.len() <= 64
+            && valid_target(&s.session_id)
+            && s.capture.valid()
             && s.preview_profile.len() <= 64
             && s.preview_mode.len() <= 64
     });
+    snapshot.sessions_available &= snapshot.session_states.len() == sessions_count;
     for d in &mut snapshot.devices {
         if let Some(model) = &mut d.model {
             *model = model.chars().take(128).collect();
@@ -951,7 +898,6 @@ fn validate_session_metrics(metrics: &SessionMetrics) -> anyhow::Result<()> {
         metrics.script_p95_ms,
     ];
     if values.iter().any(|value| !value.is_finite())
-        || metrics.profile.len() > MAX_SERVICE_TEXT_BYTES
         || metrics.preview_profile.len() > MAX_SERVICE_TEXT_BYTES
     {
         return Err(anyhow::Error::new(ServiceError::InvalidPayload {
@@ -1162,7 +1108,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     type Requests = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
-    async fn mock(partial: bool) -> (Client, Requests, tokio::task::JoinHandle<()>) {
+    async fn mock(
+        partial: bool,
+        unavailable: bool,
+    ) -> (Client, Requests, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let seen: Requests = Default::default();
@@ -1201,20 +1150,19 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push((path.to_string(), conditional));
-                    let devices = r#"[{"serial":"phone","device_id":"physical-a","state":"device","model":"Same"}]"#;
+                    let devices = r#"[{"serial":"phone","device_id":"physical-a","aliases":[],"state":"device","model":"Same","wireless":false}]"#;
                     let state = format!(
-                        r#"{{"devices":{devices},"scripts":["example_script"],"runs":[],"sessions":[{{"serial":"phone","device_id":"physical-a","session_id":"session-1","profile":"auto","preview_profile":"eco","preview_mode":"five_seconds"}}],"includes_recent_runs":true}}"#
+                        r#"{{"devices":{devices},"scripts":["example_script"],"runs":[],"sessions":[{{"serial":"phone","device_id":"physical-a","session_id":"session-1","capture":{{"profile":"balanced","short_edge":960,"max_size":1706,"script_size_override":false,"max_fps":30,"bit_rate":4000000}},"script_active":false,"preview_profile":"eco","preview_mode":"five_seconds"}}],"script_catalog_available":{}}}"#,
+                        !partial
                     );
                     let (status,body,extra)=match path{
-                        "/api/v1/state" if partial=>("503 Service Unavailable",String::new(),""),
-                        "/api/v1/state" if conditional=>("304 Not Modified",String::new(),"ETag: \"state\"\r\n"),
-                        "/api/v1/state"=>("200 OK",state,"ETag: \"state\"\r\n"),
-                        "/api/v1/devices"=>("200 OK",devices.to_owned(),""),
-                        "/api/v1/scripts" if partial=>("503 Service Unavailable",String::new(),""),
-                        "/api/v1/devices/connect"=>("200 OK","[]".into(),""),
-                        "/api/v1/devices/pair"=>("200 OK",r#"[{"serial":"adb-phone._adb-tls-connect._tcp","state":"device","wireless":true}]"#.into(),"x-scrcpyforge-connected: true\r\n"),
-                        "/api/v1/sessions/physical-a/frame.jpg" if conditional=>("304 Not Modified",String::new(),"ETag: \"frame\"\r\n"),
-                        "/api/v1/sessions/physical-a/frame.jpg"=>("200 OK","frame bytes".into(),"ETag: \"frame\"\r\n"),
+                        "/api/v2/state" if unavailable=>("503 Service Unavailable",String::new(),""),
+                        "/api/v2/state" if conditional=>("304 Not Modified",String::new(),"ETag: \"state\"\r\n"),
+                        "/api/v2/state"=>("200 OK",state,"ETag: \"state\"\r\n"),
+                        "/api/v2/devices/connect"=>("200 OK","[]".into(),""),
+                        "/api/v2/devices/pair"=>("200 OK",r#"{"devices":[{"serial":"adb-phone._adb-tls-connect._tcp","device_id":"physical-a","aliases":[],"state":"device","wireless":true}],"connected":true}"#.into(),""),
+                        "/api/v2/sessions/physical-a/frame.jpg" if conditional=>("304 Not Modified",String::new(),"ETag: \"frame\"\r\n"),
+                        "/api/v2/sessions/physical-a/frame.jpg"=>("200 OK","frame bytes".into(),"ETag: \"frame\"\r\n"),
                         _=>("200 OK","[]".into(),""),
                     };
                     let response=format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n{extra}\r\n{body}",body.len());
@@ -1223,7 +1171,7 @@ mod tests {
             }
         });
         let config = PageConfig {
-            api_url: format!("http://{address}/api/v1"),
+            api_url: format!("http://{address}/api/v2"),
             ..Default::default()
         };
         (Client::new(&config).unwrap(), seen, task)
@@ -1234,7 +1182,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let token = "fixture-token-for-sf";
         let config = PageConfig {
-            api_url: format!("http://{address}/api/v1"),
+            api_url: format!("http://{address}/api/v2"),
             ..Default::default()
         };
         let client = Client::with_token(&config, Some(token.into())).unwrap();
@@ -1253,7 +1201,7 @@ mod tests {
             assert!(request.lines().any(|line| line
                 .to_ascii_lowercase()
                 .starts_with("authorization: bearer fixture-token-for-sf")));
-            let body = r#"{"status":"ok"}"#;
+            let body = r#"{"status":"ok","web_url":"http://workstation.local:27180/"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -1272,7 +1220,7 @@ mod tests {
     }
     #[tokio::test]
     async fn aggregated_metadata_and_etag_replace_five_requests() {
-        let (client, seen, task) = mock(false).await;
+        let (client, seen, task) = mock(false, false).await;
         let snapshot = client.snapshot().await.unwrap();
         assert_eq!(snapshot.devices.len(), 1);
         assert_eq!(
@@ -1281,7 +1229,7 @@ mod tests {
         );
         assert_eq!(
             seen.lock().unwrap().as_slice(),
-            &[("/api/v1/state".into(), false)]
+            &[("/api/v2/state".into(), false)]
         );
         client.invalidate_metadata().await;
         assert_eq!(client.snapshot().await.unwrap().devices.len(), 1);
@@ -1290,8 +1238,63 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn unavailable_v2_state_never_falls_back_to_legacy_endpoints() {
+        let (client, seen, task) = mock(false, true).await;
+        assert!(client.snapshot().await.is_err());
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("/api/v2/state".into(), false)]
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn v2_identity_is_required() {
+        assert!(serde_json::from_str::<Device>(
+            r#"{"serial":"phone","state":"device","aliases":[]}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SessionState>(r#"{"serial":"phone","device_id":"id","capture":{"profile":"balanced","short_edge":960,"max_size":1706,"script_size_override":false,"max_fps":30,"bit_rate":4000000},"script_active":false,"preview_profile":"eco","preview_mode":"off"}"#).is_err());
+    }
+
+    #[test]
+    fn session_capture_is_required_and_has_a_fixed_preset() {
+        let state: SessionState = serde_json::from_str(r#"{"serial":"phone","device_id":"id","session_id":"session","capture":{"profile":"balanced","short_edge":960,"max_size":1706,"script_size_override":false,"max_fps":30,"bit_rate":4000000},"script_active":false,"preview_profile":"eco","preview_mode":"off"}"#).unwrap();
+        assert!(state.capture.valid());
+        assert_eq!(state.capture.max_fps, 30);
+        assert_eq!(state.capture.size_label(), "短边 960P");
+        let mut scripted = state.capture.clone();
+        scripted.short_edge = None;
+        scripted.max_size = 1280;
+        scripted.script_size_override = true;
+        assert_eq!(scripted.size_label(), "脚本指定 · 最长边 1280");
+        assert_eq!(scripted.max_fps, 30);
+        let mut invalid = state.capture.clone();
+        invalid.profile = "auto".into();
+        assert!(!invalid.valid());
+        assert!(serde_json::from_str::<SessionState>(r#"{"serial":"phone","device_id":"id","session_id":"session","preview_profile":"eco","preview_mode":"off"}"#).is_err());
+    }
+
+    #[test]
+    fn advertised_web_address_is_a_plain_http_origin() {
+        assert_eq!(
+            validated_web_url("http://workstation.local:27180/").as_deref(),
+            Some("http://workstation.local:27180/")
+        );
+        for bad in [
+            "file:///tmp/page",
+            "javascript:alert(1)",
+            "http://user:secret@host/",
+            "http://host/?token=secret",
+            "http://host/api/v2",
+        ] {
+            assert!(validated_web_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
     async fn partial_script_failure_does_not_hide_devices_or_enable_stale_controls() {
-        let (client, _, task) = mock(true).await;
+        let (client, _, task) = mock(true, false).await;
         let snapshot = client.snapshot().await.unwrap();
         assert_eq!(snapshot.devices.len(), 1);
         assert!(!snapshot.scripts_available);
@@ -1301,14 +1304,14 @@ mod tests {
     }
     #[tokio::test]
     async fn connect_requires_online_target_and_pair_uses_verified_result() {
-        let (client, _, task) = mock(false).await;
+        let (client, _, task) = mock(false, false).await;
         assert!(client.connect("phone.example:5555").await.is_err());
         assert!(client.pair("phone.example:37123", "123456").await.unwrap());
         task.abort();
     }
     #[tokio::test]
     async fn conditional_preview_reuses_content_and_reset_drops_validators() {
-        let (client, seen, task) = mock(false).await;
+        let (client, seen, task) = mock(false, false).await;
         let snapshot = client.snapshot().await.unwrap();
         let device = &snapshot.devices[0];
         let session = snapshot.session(device);
@@ -1324,7 +1327,7 @@ mod tests {
     }
     #[test]
     fn stable_identity_dedup_does_not_merge_two_equal_models() {
-        let mut snapshot = Snapshot { devices: serde_json::from_str(r#"[{"serial":"a","device_id":"id-a","state":"offline","model":"Same"},{"serial":"a-wifi","device_id":"id-a","state":"device","model":"Same"},{"serial":"b","device_id":"id-b","state":"device","model":"Same"}]"#).unwrap(), ..Default::default() };
+        let mut snapshot = Snapshot { devices: serde_json::from_str(r#"[{"serial":"a","device_id":"id-a","aliases":[],"state":"offline","model":"Same"},{"serial":"a-wifi","device_id":"id-a","aliases":[],"state":"device","model":"Same"},{"serial":"b","device_id":"id-b","aliases":[],"state":"device","model":"Same"}]"#).unwrap(), ..Default::default() };
         normalize_snapshot(&mut snapshot).unwrap();
         assert_eq!(snapshot.devices.len(), 2);
         assert_eq!(snapshot.devices[0].serial, "a-wifi");

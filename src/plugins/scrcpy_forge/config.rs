@@ -41,8 +41,6 @@ pub struct Endpoints {
     pub health: String,
     #[serde(default = "shutdown")]
     pub shutdown: String,
-    #[serde(default = "devices")]
-    pub devices: String,
     #[serde(default = "connect")]
     pub connect: String,
     #[serde(default = "pairing_services")]
@@ -61,24 +59,16 @@ pub struct Endpoints {
     pub device_preview: String,
     #[serde(default = "session_preview")]
     pub session_preview: String,
-    #[serde(default = "session_metrics")]
-    pub session_metrics: String,
     #[serde(default = "metrics")]
     pub metrics: String,
-    #[serde(default = "scripts")]
-    pub tasks: String,
-    #[serde(default = "runs")]
-    pub task_runs: String,
-    #[serde(default = "sessions")]
-    pub sessions: String,
-    #[serde(default = "session_start")]
-    pub session_start: String,
     #[serde(default = "task_run")]
     pub task_run: String,
     #[serde(default = "task_stop")]
     pub task_stop: String,
-    #[serde(default = "profile")]
-    pub profile: String,
+    #[serde(default = "capture_profile")]
+    pub capture_profile: String,
+    #[serde(default = "preview_profile")]
+    pub preview_profile: String,
 }
 
 impl Default for Endpoints {
@@ -86,7 +76,6 @@ impl Default for Endpoints {
         Self {
             health: health(),
             shutdown: shutdown(),
-            devices: devices(),
             connect: connect(),
             pairing_services: pairing_services(),
             pair: pair(),
@@ -96,15 +85,11 @@ impl Default for Endpoints {
             preview_stream: preview_stream(),
             device_preview: device_preview(),
             session_preview: session_preview(),
-            session_metrics: session_metrics(),
             metrics: metrics(),
-            tasks: scripts(),
-            task_runs: runs(),
-            sessions: sessions(),
-            session_start: session_start(),
             task_run: task_run(),
             task_stop: task_stop(),
-            profile: profile(),
+            capture_profile: capture_profile(),
+            preview_profile: preview_profile(),
         }
     }
 }
@@ -125,7 +110,7 @@ pub struct CardConfig {
 }
 
 fn default_api_url() -> String {
-    "http://127.0.0.1:27180/api/v1".into()
+    "http://127.0.0.1:27180/api/v2".into()
 }
 fn default_auth_token_env() -> String {
     "SCRCPYFORGE_AUTH_TOKEN".into()
@@ -192,9 +177,6 @@ fn health() -> String {
 fn shutdown() -> String {
     "shutdown".into()
 }
-fn devices() -> String {
-    "devices".into()
-}
 fn connect() -> String {
     "devices/connect".into()
 }
@@ -222,23 +204,8 @@ fn device_preview() -> String {
 fn session_preview() -> String {
     "sessions/{serial}/frame.jpg".into()
 }
-fn session_metrics() -> String {
-    "sessions/{serial}/metrics".into()
-}
 fn metrics() -> String {
     "metrics".into()
-}
-fn scripts() -> String {
-    "scripts".into()
-}
-fn runs() -> String {
-    "scripts/runs".into()
-}
-fn sessions() -> String {
-    "sessions".into()
-}
-fn session_start() -> String {
-    "sessions/{serial}/start".into()
 }
 fn task_run() -> String {
     "scripts/run-named".into()
@@ -246,8 +213,11 @@ fn task_run() -> String {
 fn task_stop() -> String {
     "scripts/devices/{serial}/stop".into()
 }
-fn profile() -> String {
-    "sessions/{serial}/{kind}".into()
+fn capture_profile() -> String {
+    "sessions/{serial}/capture-profile".into()
+}
+fn preview_profile() -> String {
+    "sessions/{serial}/preview-profile".into()
 }
 
 impl Default for PageConfig {
@@ -320,6 +290,9 @@ impl PageConfig {
     }
     pub(crate) fn validate(&self) -> Result<(), String> {
         let parsed = self.parsed_url()?;
+        if !parsed.path().trim_end_matches('/').ends_with("/api/v2") {
+            return Err("ScrcpyForge API URL must use /api/v2".into());
+        }
         let token = self.auth_token()?;
         if !is_loopback_url(&parsed) && (parsed.scheme() != "https" || token.is_none()) {
             return Err("remote ScrcpyForge requires HTTPS and an authentication token environment variable".into());
@@ -352,7 +325,6 @@ impl PageConfig {
         for (name, endpoint) in [
             ("health", &self.endpoints.health),
             ("shutdown", &self.endpoints.shutdown),
-            ("devices", &self.endpoints.devices),
             ("connect", &self.endpoints.connect),
             ("pairing_services", &self.endpoints.pairing_services),
             ("pair", &self.endpoints.pair),
@@ -362,15 +334,11 @@ impl PageConfig {
             ("preview_stream", &self.endpoints.preview_stream),
             ("device_preview", &self.endpoints.device_preview),
             ("session_preview", &self.endpoints.session_preview),
-            ("session_metrics", &self.endpoints.session_metrics),
             ("metrics", &self.endpoints.metrics),
-            ("tasks", &self.endpoints.tasks),
-            ("task_runs", &self.endpoints.task_runs),
-            ("sessions", &self.endpoints.sessions),
-            ("session_start", &self.endpoints.session_start),
             ("task_run", &self.endpoints.task_run),
             ("task_stop", &self.endpoints.task_stop),
-            ("profile", &self.endpoints.profile),
+            ("capture_profile", &self.endpoints.capture_profile),
+            ("preview_profile", &self.endpoints.preview_profile),
         ] {
             let path = endpoint.trim_start_matches('/');
             if path.is_empty()
@@ -451,7 +419,11 @@ mod tests {
         let page = &config.pages[0];
         assert_eq!(page.kind.as_deref(), Some("scrcpy-forge"));
         let plugin: PageConfig = page.plugin.clone().unwrap().try_into().unwrap();
-        assert_eq!(plugin.endpoints.tasks, "scripts");
+        assert_eq!(plugin.endpoints.state, "state");
+        assert_eq!(
+            plugin.endpoints.preview_profile,
+            "sessions/{serial}/preview-profile"
+        );
         assert_eq!(plugin.cards.len(), 3);
     }
 
@@ -461,10 +433,20 @@ mod tests {
         config.cards.push(config.cards[0].clone());
         assert!(config.validate().is_err());
         config.cards.pop();
-        config.api_url = "http://example.invalid/api/v1".into();
+        config.api_url = "http://example.invalid/api/v2".into();
         assert!(config.validate().is_err());
-        config.api_url = "http://[::1]:27180/api/v1".into();
+        config.api_url = "http://[::1]:27180/api/v2".into();
         assert!(config.is_local());
+    }
+
+    #[test]
+    fn old_api_and_legacy_endpoint_fields_are_rejected() {
+        let config = PageConfig {
+            api_url: "http://127.0.0.1:27180/api/v1".into(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<super::Endpoints>("tasks = \"scripts\"").is_err());
     }
 
     #[test]
@@ -473,7 +455,7 @@ mod tests {
         assert_eq!(page.id, "scrcpy-forge");
         assert_eq!(page.kind.as_deref(), Some("scrcpy-forge"));
         let config: PageConfig = page.plugin.unwrap().try_into().unwrap();
-        assert_eq!(config.api_url, "http://127.0.0.1:27180/api/v1");
+        assert_eq!(config.api_url, "http://127.0.0.1:27180/api/v2");
         assert_eq!(config.cards.len(), 3);
     }
 }

@@ -152,6 +152,7 @@ pub fn build(
                 row.append(&view.status);
                 row.append(&view.toggle);
                 shell.body.append(&row);
+                shell.body.append(&view.web);
                 shell.body.append(&view.connect);
                 super::pairing::attach(
                     &view.connect,
@@ -284,7 +285,7 @@ fn start_health_loop(
             let Some(widget)=flow.upgrade()else{break;};let mapped=widget.is_mapped();drop(widget);let mode=current_mode(&context.runtime);
             if let Some(w)=&widgets{w.sync(&context.backend,local);}
             if mapped&&mode!=PreviewMode::Stopped&&context.backend.should_probe(){
-                let epoch=context.backend.epoch.get();let client=context.client.clone();let mut task=context.handle.spawn(async move{client.healthy().await});
+                let epoch=context.backend.epoch.get();let client=context.client.clone();let mut task=context.handle.spawn(async move{client.health_info().await});
                 let result=loop {tokio::select!{
                     _=context.token.cancelled()=>{task.abort();break 'outer;},
                     result=&mut task=>break result,
@@ -296,8 +297,8 @@ fn start_health_loop(
                         if interrupted {task.abort();continue 'outer;}
                     },
                 }};
-                let healthy=result.unwrap_or(false);failures=if healthy{0}else{failures.saturating_add(1)};
-                context.backend.apply_probe(epoch,healthy);
+                let health=result.unwrap_or(None);failures=if health.is_some(){0}else{failures.saturating_add(1)};
+                context.backend.apply_probe(epoch,health);
                 if let Some(w)=&widgets{w.sync(&context.backend,local);}
             }
             let delay=if !mapped||mode==PreviewMode::Stopped||!context.backend.should_probe(){Duration::from_secs(3600)}else{retry_delay(match mode{PreviewMode::Full=>base,PreviewMode::Reduced=>base.saturating_mul(3),_=>base.saturating_mul(4)},failures)};
@@ -644,7 +645,7 @@ fn start_preview_round(
                 PreviewUpdate::Frame{key,generation,result}=>{let Some((_,v))=views.get(&key).and_then(|pair|pair.preview.as_ref())else{continue;};if *v.generation.borrow()!=generation||!visible(&v.picture,&scroll){continue;}
                     match result{Ok((hash,texture,age))=>{if let Some(texture)=texture{v.picture.set_paintable(Some(&texture));}v.frame_hash.set(Some(hash));v.frame_status.set_text(if age.is_some_and(|age|age>10_000){"画面未更新（静止或暂未收到新帧）"}else{""});},Err(_)=>v.frame_status.set_text("预览暂不可用，等待重试")}
                 },
-                PreviewUpdate::Metrics(metrics)=>{for pair in views.values(){if let Some((_,v))=&pair.preview{let serial=v.serial.borrow();let key=v.key.as_str();v.update_metrics(metrics.get(key).or_else(||metrics.get(serial.as_str())));}}}
+                PreviewUpdate::Metrics(metrics)=>{for pair in views.values(){if let Some((_,v))=&pair.preview{let key=v.key.as_str();v.update_metrics(metrics.get(key));}}}
             }
         }
     });
@@ -796,7 +797,7 @@ impl DevicePreviewWidgets {
     fn update_metrics(&self, metrics: Option<&SessionMetrics>) {
         self.details.set_visible(metrics.is_some());
         if let Some(m) = metrics {
-            self.details.set_text(&format!("解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS · 帧龄 {:.0}ms\n延迟均值 {:.1} · P50 {:.1} / P95 {:.1} ms · 丢帧 {}",m.decoded_fps,m.preview_fps,m.script_fps,m.latest_frame_age_ms,m.average_script_ms,m.script_p50_ms,m.script_p95_ms,m.dropped_script_frames));
+            self.details.set_text(&format!("解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS · 帧龄 {:.0}ms\n延迟均值 {:.1} · P50 {:.1} / P95 {:.1} ms · 丢帧 {} · 重检 {}",m.decoded_fps,m.preview_fps,m.script_fps,m.latest_frame_age_ms,m.average_script_ms,m.script_p50_ms,m.script_p95_ms,m.dropped_script_frames,m.script_rescans));
         }
     }
 }

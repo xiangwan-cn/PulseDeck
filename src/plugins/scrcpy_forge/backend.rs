@@ -2,7 +2,7 @@
 //! running backend or resets the user's explicit start/stop intent.
 use super::{
     config::PageConfig,
-    service::{Client, DaemonController},
+    service::{Client, DaemonController, HealthInfo},
 };
 use gtk::prelude::*;
 use std::{
@@ -33,6 +33,7 @@ pub(super) struct Backend {
     pub available: Rc<Cell<bool>>,
     pub epoch: Cell<u64>,
     status: RefCell<String>,
+    web_url: RefCell<Option<String>>,
     starting_until: Cell<Option<Instant>>,
     subscribers: RefCell<Vec<async_channel::Sender<()>>>,
 }
@@ -46,6 +47,7 @@ impl Backend {
             available: Rc::new(Cell::new(false)),
             epoch: Cell::new(0),
             status: RefCell::new("检查中…".into()),
+            web_url: Default::default(),
             starting_until: Cell::new(None),
             subscribers: Default::default(),
         }
@@ -79,6 +81,9 @@ impl Backend {
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
     fn set_available(&self, value: bool) {
+        if !value {
+            self.set_web_url(None);
+        }
         if self.available.replace(value) != value {
             self.bump();
             self.notify();
@@ -97,16 +102,24 @@ impl Backend {
     fn toggle_active(&self) -> bool {
         self.intent.get() == Intent::On || self.available.get()
     }
-    pub fn apply_probe(&self, epoch: u64, healthy: bool) {
+    fn set_web_url(&self, url: Option<String>) {
+        if *self.web_url.borrow() != url {
+            *self.web_url.borrow_mut() = url;
+            self.notify();
+        }
+    }
+    pub fn apply_probe(&self, epoch: u64, health: Option<HealthInfo>) {
         if self.epoch.get() != epoch || !self.should_probe() {
             return;
         }
-        if healthy {
+        if let Some(health) = health {
+            self.set_web_url(health.web_url);
             self.intent.set(Intent::On);
             self.starting_until.set(None);
             self.set_available(true);
             self.set_status("运行中");
         } else {
+            self.set_web_url(None);
             self.set_available(false);
             let starting = self
                 .starting_until
@@ -143,7 +156,7 @@ impl Backend {
         let backend = self.clone();
         let completion_token = app_token.clone();
         let probe = handle.spawn(async move {
-            tokio::select! {_=app_token.cancelled()=>None,result=client.healthy()=>Some(result)}
+            tokio::select! {_=app_token.cancelled()=>None,result=client.health_info()=>Some(result)}
         });
         glib::MainContext::default().spawn_local(async move {
             let result = probe.await;
@@ -152,12 +165,13 @@ impl Backend {
             }
             backend.phase.set(Phase::Idle);
             match result {
-                Ok(Some(true)) => {
+                Ok(Some(Some(health))) => {
+                    backend.set_web_url(health.web_url);
                     backend.set_available(true);
                     backend.starting_until.set(None);
                     backend.set_status("运行中");
                 }
-                Ok(Some(false)) => {
+                Ok(Some(None)) => {
                     let started =
                         config
                             .auth_token()
@@ -252,6 +266,7 @@ pub(super) fn shutdown_owned() {
 
 pub(super) struct Widgets {
     pub status: gtk::Label,
+    pub web: gtk::Label,
     pub toggle: gtk::Switch,
     pub connect: gtk::Button,
     updating: Rc<Cell<bool>>,
@@ -269,6 +284,13 @@ impl Widgets {
         status.set_hexpand(true);
         status.set_wrap(true);
         status.update_property(&[gtk::accessible::Property::Label("ScrcpyForge 服务状态")]);
+        let web = gtk::Label::new(Some("Web：待连接"));
+        web.set_halign(gtk::Align::Start);
+        web.set_wrap(true);
+        web.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        web.set_max_width_chars(28);
+        web.set_selectable(true);
+        web.add_css_class("dim-label");
         let toggle = gtk::Switch::new();
         toggle.update_property(&[gtk::accessible::Property::Label(
             "启用或停止 ScrcpyForge 服务",
@@ -300,6 +322,7 @@ impl Widgets {
         });
         let result = Self {
             status,
+            web,
             toggle,
             connect,
             updating,
@@ -314,6 +337,14 @@ impl Widgets {
             .set_sensitive(local && backend.phase.get() == Phase::Idle);
         self.updating.set(false);
         self.status.set_text(&backend.status.borrow());
+        let web_url = backend.web_url.borrow();
+        self.web.set_text(
+            &web_url
+                .as_deref()
+                .map(|url| format!("Web：{url}"))
+                .unwrap_or_else(|| "Web：待连接".into()),
+        );
+        self.web.set_tooltip_text(web_url.as_deref());
         self.connect
             .set_sensitive(backend.available.get() && backend.phase.get() == Phase::Idle);
     }
@@ -325,13 +356,23 @@ mod tests {
     #[test]
     fn transient_health_failure_keeps_intent_and_reprobes() {
         let backend = Backend::new();
-        backend.apply_probe(0, true);
+        backend.apply_probe(
+            0,
+            Some(HealthInfo {
+                web_url: Some("http://workstation.local:27180/".into()),
+            }),
+        );
         let epoch = backend.epoch.get();
-        backend.apply_probe(epoch, false);
+        backend.apply_probe(epoch, None);
         assert!(!backend.available.get());
         assert!(backend.toggle_active());
         assert!(backend.should_probe());
-        backend.apply_probe(backend.epoch.get(), true);
+        backend.apply_probe(
+            backend.epoch.get(),
+            Some(HealthInfo {
+                web_url: Some("http://workstation.local:27180/".into()),
+            }),
+        );
         assert!(backend.available.get());
     }
     #[test]
@@ -341,7 +382,12 @@ mod tests {
         backend.intent.set(Intent::Off);
         backend.phase.set(Phase::Stopping);
         backend.bump();
-        backend.apply_probe(epoch, true);
+        backend.apply_probe(
+            epoch,
+            Some(HealthInfo {
+                web_url: Some("http://workstation.local:27180/".into()),
+            }),
+        );
         assert!(!backend.available.get());
         assert!(!backend.toggle_active());
     }
