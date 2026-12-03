@@ -239,7 +239,7 @@ fn pop_oldest_memory_entry(cache: &mut MemoryCache) -> Option<MemoryMetric> {
 
 fn cleanup_disk_cache() {
     let tick = DISK_CLEANUP_TICK.fetch_add(1, Ordering::Relaxed);
-    if tick % 32 != 0 {
+    if !tick.is_multiple_of(32) {
         return;
     }
 

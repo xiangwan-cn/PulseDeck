@@ -13,7 +13,9 @@ kind = "scrcpy-forge"
 
 [pages.plugin]
 api_url = "http://127.0.0.1:27180/api/v1"
-daemon_program = "scrcpy-forge-daemon"
+# Remote API URLs require HTTPS and a token in this environment variable.
+auth_token_env = "SCRCPYFORGE_AUTH_TOKEN"
+daemon_program = "forge-daemon"
 daemon_args = []
 preview_interval_seconds = 5
 metadata_interval_seconds = 10
@@ -28,9 +30,16 @@ health = "health"
 shutdown = "shutdown"
 devices = "devices"
 connect = "devices/connect"
+pairing_services = "devices/pairing-services"
+pair = "devices/pair"
+state = "state"
+events = "events"
+preview_mode = "sessions/{serial}/preview-mode"
+preview_stream = "sessions/{serial}/preview"
 device_preview = "devices/{serial}/screenshot"
 session_preview = "sessions/{serial}/frame.jpg"
 session_metrics = "sessions/{serial}/metrics"
+metrics = "metrics"
 tasks = "scripts"
 task_runs = "scripts/runs"
 sessions = "sessions"

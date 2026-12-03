@@ -16,7 +16,7 @@ pub struct NetworkSnapshot {
 }
 
 pub struct NetworkSource {
-    connection: Option<zbus::blocking::Connection>,
+    connection: Option<gio::DBusConnection>,
     snapshot: Option<NetworkSnapshot>,
     invalidated: bool,
     fallback_deadline: Duration,
@@ -25,7 +25,7 @@ pub struct NetworkSource {
 impl NetworkSource {
     pub fn new() -> Self {
         Self {
-            connection: zbus::blocking::Connection::system().ok(),
+            connection: gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok(),
             snapshot: None,
             invalidated: true,
             fallback_deadline: Duration::from_secs(30),
@@ -47,7 +47,7 @@ impl NetworkSource {
         }
 
         if self.connection.is_none() {
-            self.connection = zbus::blocking::Connection::system().ok();
+            self.connection = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok();
         }
         let manager_state = self.connection.as_ref().and_then(network_manager_state);
         if manager_state.is_none() {
@@ -209,53 +209,62 @@ fn udp_probe_ip() -> String {
     }
 }
 
-fn network_manager_state(
-    connection: &zbus::blocking::Connection,
-) -> Option<(u32, String, Option<String>)> {
-    let manager = zbus::blocking::Proxy::new(
-        connection,
-        "org.freedesktop.NetworkManager",
-        "/org/freedesktop/NetworkManager",
-        "org.freedesktop.NetworkManager",
-    )
-    .ok()?;
-    let connectivity = manager.get_property::<u32>("Connectivity").ok()?;
-    let primary = manager
-        .get_property::<zbus::zvariant::OwnedObjectPath>("PrimaryConnection")
-        .ok()?;
-    let (name, primary_iface) = if primary.as_str() == "/" {
-        (String::new(), None)
-    } else {
-        let active = zbus::blocking::Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            primary.as_str(),
-            "org.freedesktop.NetworkManager.Connection.Active",
+fn nm_property<T: glib::variant::FromVariant>(
+    connection: &gio::DBusConnection,
+    path: &str,
+    interface: &str,
+    property: &str,
+) -> Option<T> {
+    use glib::variant::ToVariant;
+    let params = (interface, property).to_variant();
+    let reply = connection
+        .call_sync(
+            Some("org.freedesktop.NetworkManager"),
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&params),
+            Some(glib::VariantTy::new("(v)").ok()?),
+            gio::DBusCallFlags::NONE,
+            2000,
+            gio::Cancellable::NONE,
         )
-        .ok();
-        let name = active
-            .as_ref()
-            .and_then(|proxy| proxy.get_property::<String>("Id").ok())
-            .unwrap_or_default();
-        let primary_iface = active
-            .and_then(|proxy| {
-                proxy
-                    .get_property::<Vec<zbus::zvariant::OwnedObjectPath>>("Devices")
-                    .ok()
-            })
-            .and_then(|devices| devices.into_iter().next())
-            .and_then(|device| {
-                let proxy = zbus::blocking::Proxy::new(
-                    connection,
-                    "org.freedesktop.NetworkManager",
-                    device.as_str(),
-                    "org.freedesktop.NetworkManager.Device",
-                )
-                .ok()?;
-                proxy.get_property::<String>("Interface").ok()
-            });
-        (name, primary_iface)
-    };
+        .ok()?;
+    reply.child_value(0).as_variant()?.get::<T>()
+}
+fn network_manager_state(
+    connection: &gio::DBusConnection,
+) -> Option<(u32, String, Option<String>)> {
+    use glib::variant::ObjectPath;
+    const PATH: &str = "/org/freedesktop/NetworkManager";
+    const IFACE: &str = "org.freedesktop.NetworkManager";
+    let connectivity = nm_property::<u32>(connection, PATH, IFACE, "Connectivity")?;
+    let primary = nm_property::<ObjectPath>(connection, PATH, IFACE, "PrimaryConnection")?;
+    if primary.as_str() == "/" {
+        return Some((connectivity, String::new(), None));
+    }
+    let name = nm_property::<String>(
+        connection,
+        primary.as_str(),
+        "org.freedesktop.NetworkManager.Connection.Active",
+        "Id",
+    )
+    .unwrap_or_default();
+    let primary_iface = nm_property::<Vec<ObjectPath>>(
+        connection,
+        primary.as_str(),
+        "org.freedesktop.NetworkManager.Connection.Active",
+        "Devices",
+    )
+    .and_then(|devices| devices.into_iter().next())
+    .and_then(|device| {
+        nm_property::<String>(
+            connection,
+            device.as_str(),
+            "org.freedesktop.NetworkManager.Device",
+            "Interface",
+        )
+    });
     Some((connectivity, name, primary_iface))
 }
 

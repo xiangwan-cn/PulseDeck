@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, Timelike};
+use super::time::local_now;
 
 use super::config::{RuntimeConfig, HARD_MAX_OBSERVATION_LEASE_SECONDS};
 #[cfg_attr(not(feature = "pet-card"), allow(unused_imports))]
@@ -107,11 +107,6 @@ impl RuntimeSubscription {
     #[cfg(test)]
     pub fn try_recv(&self) -> Result<RuntimeSnapshot, async_channel::TryRecvError> {
         self.receiver.try_recv()
-    }
-
-    #[cfg(feature = "scrcpy-forge")]
-    pub fn is_closed(&self) -> bool {
-        self.receiver.is_closed()
     }
 }
 
@@ -431,7 +426,7 @@ impl RuntimeManager {
                 now.saturating_duration_since(since)
                     >= Duration::from_secs(cfg.inactive_grace_seconds)
             });
-        let local_hour = Local::now().hour() as u8;
+        let local_hour = local_now().hour() as u8;
         let facts = RuntimeFacts {
             mapped: self.mapped.get(),
             active: self.active.get(),
@@ -503,7 +498,7 @@ impl RuntimeManager {
         if let Some(deadline) = self.observation_lease.get() {
             deadlines.push(deadline);
         }
-        if let Some(seconds) = seconds_until_quiet_boundary(cfg, Local::now()) {
+        if let Some(seconds) = seconds_until_quiet_boundary(cfg, local_now()) {
             deadlines.push(deadline_after(now, Duration::from_secs(seconds)));
         }
         if let Some(agent) = self.agent.borrow().as_ref() {
@@ -579,10 +574,7 @@ fn battery_stage_for(capacity: f64, current: BatteryStage, cfg: &RuntimeConfig) 
     }
 }
 
-fn seconds_until_quiet_boundary(
-    cfg: &RuntimeConfig,
-    local: chrono::DateTime<Local>,
-) -> Option<u64> {
+fn seconds_until_quiet_boundary(cfg: &RuntimeConfig, local: glib::DateTime) -> Option<u64> {
     if !cfg.quiet_hours_enabled
         || cfg.quiet_hours_start_hour > 23
         || cfg.quiet_hours_end_hour > 23

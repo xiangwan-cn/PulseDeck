@@ -1,24 +1,22 @@
-//! Configuration-driven external device-service page.
-
+//! Device-service page. The backend lifecycle, metadata refresh and preview
+//! workers have independent ownership and cancellation boundaries.
+use super::{
+    backend,
+    config::{CardConfig, PageConfig as ScrcpyForgeConfig},
+    controls, events, live, preview,
+    service::{Client, Device, SessionMetrics, SessionState, Snapshot},
+};
+use crate::core::runtime::{RuntimeHandle, WorkLevel};
+use futures_util::StreamExt;
+use gtk::prelude::*;
+use gtk::{Align, Box as GtkBox, FlowBox, Label, Orientation, Picture};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
-    future::Future,
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::{HashMap, HashSet},
     rc::Rc,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
-
-use gtk::prelude::*;
-use gtk::{
-    Align, Box as GtkBox, Button, DropDown, Entry, FlowBox, Label, Orientation, Picture, Switch,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-
-use super::config::{CardConfig, PageConfig as ScrcpyForgeConfig};
-use super::service::{Client, DaemonController, Device, SessionMetrics, Snapshot};
-use crate::core::runtime::{RuntimeHandle, WorkLevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewMode {
@@ -27,116 +25,6 @@ enum PreviewMode {
     MetadataOnly,
     Stopped,
 }
-
-struct DecodedPreview {
-    hash: u64,
-    texture: gtk::gdk::Texture,
-}
-
-struct DecodedSnapshot {
-    devices: Vec<(Device, Option<DecodedPreview>)>,
-    scripts: Vec<String>,
-    runs: Vec<super::service::ScriptRun>,
-    sessions: Vec<String>,
-    metrics: HashMap<String, SessionMetrics>,
-}
-
-const MAX_PREVIEW_DECODE_TASKS: usize = 2;
-static PREVIEW_DECODE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PREVIEW_DECODE_TASKS)));
-
-#[derive(Clone)]
-struct BackendContext {
-    config: ScrcpyForgeConfig,
-    client: Client,
-    daemon: DaemonController,
-    handle: tokio::runtime::Handle,
-    runtime: RuntimeHandle,
-    cancellation: CancellationToken,
-    service_available: Rc<Cell<bool>>,
-    service_event_tx: async_channel::Sender<()>,
-}
-
-struct SnapshotRenderContext<'a> {
-    flow: &'a FlowBox,
-    device_views: &'a Rc<RefCell<HashMap<String, DevicePairWidgets>>>,
-    scripts_signature: &'a Rc<Cell<u64>>,
-    snapshot: DecodedSnapshot,
-    client: &'a Client,
-    handle: &'a tokio::runtime::Handle,
-    devices_config: Option<&'a CardConfig>,
-    scripts_config: Option<&'a CardConfig>,
-    page_config: &'a ScrcpyForgeConfig,
-    preview_width: i32,
-    preview_height: i32,
-    cancellation: CancellationToken,
-}
-
-async fn decode_snapshot(
-    snapshot: Snapshot,
-    handle: &tokio::runtime::Handle,
-    permits: Arc<tokio::sync::Semaphore>,
-    cancellation: CancellationToken,
-) -> Option<DecodedSnapshot> {
-    let permit = tokio::select! {
-        permit = permits.acquire_owned() => permit.ok()?,
-        _ = cancellation.cancelled() => return None,
-    };
-    until_shutdown(
-        handle.spawn_blocking(move || {
-            let _permit = permit;
-            let devices = snapshot
-                .devices
-                .into_iter()
-                .map(|(device, png)| {
-                    let preview = png.and_then(|png| {
-                        let mut hasher = DefaultHasher::new();
-                        png.hash(&mut hasher);
-                        let hash = hasher.finish();
-                        match gtk::gdk::Texture::from_bytes(&glib::Bytes::from(png.as_ref())) {
-                            Ok(texture) => {
-                                crate::core::power_debug::increment(
-                                    crate::core::power_debug::Counter::ImageDecode,
-                                );
-                                Some(DecodedPreview { hash, texture })
-                            }
-                            Err(error) => {
-                                crate::core::error_limiter::warn(
-                                    format!("scrcpy-forge:decode:{}", device.serial),
-                                    format!("预览解码失败: {error}"),
-                                );
-                                None
-                            }
-                        }
-                    });
-                    (device, preview)
-                })
-                .collect();
-            DecodedSnapshot {
-                devices,
-                scripts: snapshot.scripts,
-                runs: snapshot.runs,
-                sessions: snapshot.sessions,
-                metrics: snapshot.metrics,
-            }
-        }),
-        cancellation,
-    )
-    .await?
-    .ok()
-}
-
-async fn until_shutdown<F, T>(future: F, cancellation: CancellationToken) -> Option<T>
-where
-    F: Future<Output = T>,
-{
-    tokio::pin!(future);
-    tokio::select! {
-        result = &mut future => Some(result),
-        _ = cancellation.cancelled() => None,
-    }
-}
-
 fn preview_mode(level: WorkLevel, periodic_refresh_paused: bool) -> PreviewMode {
     if periodic_refresh_paused {
         return PreviewMode::Stopped;
@@ -148,33 +36,57 @@ fn preview_mode(level: WorkLevel, periodic_refresh_paused: bool) -> PreviewMode 
         WorkLevel::Suspended => PreviewMode::Stopped,
     }
 }
+fn current_mode(runtime: &RuntimeHandle) -> PreviewMode {
+    let s = runtime.snapshot();
+    preview_mode(s.work_level, s.periodic_refresh_paused)
+}
+fn retry_delay(base: u64, failures: u32) -> Duration {
+    Duration::from_secs(base.saturating_mul(1u64 << failures.min(5)).clamp(1, 300))
+}
+fn wake(tx: &async_channel::Sender<()>) {
+    let _ = tx.try_send(());
+}
+fn cancel_preview(slot: &Rc<RefCell<Option<CancellationToken>>>) {
+    if let Some(token) = slot.borrow_mut().take() {
+        token.cancel();
+    }
+}
 
-fn preview_retry_delay(base_seconds: u64, failures: u32) -> u64 {
-    let factor = 1_u64 << failures.min(6);
-    base_seconds.saturating_mul(factor).clamp(1, 5 * 60)
+type Views = Rc<RefCell<HashMap<String, DevicePairWidgets>>>;
+struct BuildContext {
+    client: Client,
+    handle: tokio::runtime::Handle,
+    runtime: RuntimeHandle,
+    token: CancellationToken,
+    backend: Rc<backend::Backend>,
+    wake: async_channel::Sender<()>,
+    controls: controls::Context,
+    views: Views,
+    streams: Rc<RefCell<live::Streams>>,
+    events: Rc<RefCell<events::Feed>>,
+    preview_cancel: Rc<RefCell<Option<CancellationToken>>>,
 }
 
 pub fn build(
     handle: tokio::runtime::Handle,
     cfg: ScrcpyForgeConfig,
     runtime: RuntimeHandle,
-    cancellation: CancellationToken,
-) -> gtk::ScrolledWindow {
+    application: CancellationToken,
+) -> anyhow::Result<gtk::ScrolledWindow> {
+    let client = Client::new(&cfg)?;
+    let token = application.child_token();
+    let backend = backend::Backend::for_config(&cfg);
     let mut cards = if cfg.cards.is_empty() {
         default_cards()
     } else {
         cfg.cards.clone()
     };
-    cards.retain(|card| card.enabled);
-    cards.sort_by_key(|card| card.order);
-
+    cards.retain(|c| c.enabled);
+    cards.sort_by_key(|c| c.order);
     let flow = FlowBox::new();
     flow.set_selection_mode(gtk::SelectionMode::None);
     flow.set_min_children_per_line(1);
     flow.set_max_children_per_line(cfg.columns.max(1));
-    // The preview, backend controls and script controls have very different
-    // natural heights. Equal-height FlowBox children made short cards contain
-    // large empty areas whenever they shared a row with a preview.
     flow.set_homogeneous(false);
     flow.set_row_spacing(6);
     flow.set_column_spacing(6);
@@ -184,532 +96,558 @@ pub fn build(
     flow.set_margin_end(4);
     flow.set_halign(Align::Center);
     flow.set_valign(Align::Start);
-
-    let client = Client::new(&cfg);
-    let daemon = DaemonController::default();
-    let service_available = Rc::new(Cell::new(false));
-    let (service_event_tx, service_event_rx) = async_channel::bounded::<()>(1);
-    let backend_context = BackendContext {
-        config: cfg.clone(),
-        client: client.clone(),
-        daemon: daemon.clone(),
-        handle: handle.clone(),
-        runtime: runtime.clone(),
-        cancellation: cancellation.clone(),
-        service_available: service_available.clone(),
-        service_event_tx: service_event_tx.clone(),
-    };
-    let mut devices_cfg = None;
-    let mut scripts_cfg = None;
-
-    for card in cards {
-        match card.role.as_str() {
-            "backend" => flow.append(&backend_card(&card, &backend_context)),
-            "devices" => {
-                devices_cfg = Some(card);
-            }
-            "scripts" => {
-                scripts_cfg = Some(card);
-            }
-            role => tracing::warn!(role, "unknown ScrcpyForge card role"),
-        }
-    }
-
-    let device_views = Rc::new(RefCell::new(HashMap::<String, DevicePairWidgets>::new()));
-    let scripts_signature = Rc::new(Cell::new(0_u64));
-    let preview_height = cfg.preview_height.max(1);
-    let preview_width = (cfg.card_width - 20).max(1);
-
-    let (tx, rx) = async_channel::bounded(1);
-    let busy = Rc::new(Cell::new(false));
-    let request = {
-        let client = client.clone();
-        let handle = handle.clone();
-        let tx = tx.clone();
-        let cancellation = cancellation.clone();
-        move |include_previews: bool| {
-            let client = client.clone();
-            let tx = tx.clone();
-            let cancellation = cancellation.clone();
-            handle.spawn(async move {
-                let Some(result) =
-                    until_shutdown(client.snapshot(include_previews), cancellation).await
-                else {
-                    return;
-                };
-                let _ = tx.try_send(result);
-            });
-        }
-    };
-    let mode_rx = runtime.subscribe();
-    let (visibility_tx, visibility_rx) = async_channel::bounded::<()>(1);
-    flow.connect_map({
-        let visibility_tx = visibility_tx.clone();
-        move |_| {
-            let _ = visibility_tx.try_send(());
-        }
-    });
-    let visibility_shutdown = visibility_tx.clone();
-    let snapshot_shutdown = tx.clone();
-    flow.connect_unmap(move |_| {
-        let _ = visibility_tx.try_send(());
-    });
-    flow.connect_destroy(move |_| {
-        visibility_shutdown.close();
-        snapshot_shutdown.close();
-    });
-    let weak_flow = flow.downgrade();
-    let preview_seconds = cfg.preview_interval_seconds.max(1);
-    let request_busy = busy.clone();
-    let preview_failures = Rc::new(Cell::new(0_u32));
-    let preview_failures_for_poll = preview_failures.clone();
-    let render_runtime = runtime.clone();
-    let service_available_for_poll = service_available.clone();
-    glib::MainContext::default().spawn_local(async move {
-        loop {
-            let Some(flow) = weak_flow.upgrade() else {
-                break;
-            };
-            let snapshot = runtime.snapshot();
-            let mode = preview_mode(snapshot.work_level, snapshot.periodic_refresh_paused);
-            if flow.is_mapped()
-                && service_available_for_poll.get()
-                && mode != PreviewMode::Stopped
-                && !request_busy.replace(true)
-            {
-                request(mode != PreviewMode::MetadataOnly);
-            }
-            drop(flow);
-            let base_delay = match mode {
-                PreviewMode::Full => preview_seconds,
-                PreviewMode::Reduced => preview_seconds.saturating_mul(3),
-                PreviewMode::MetadataOnly => preview_seconds.saturating_mul(8),
-                PreviewMode::Stopped => 3600,
-            };
-            let delay = if !service_available_for_poll.get() {
-                3600
-            } else {
-                preview_retry_delay(base_delay, preview_failures_for_poll.get())
-            };
-            let timer = Box::pin(glib::timeout_future(Duration::from_secs(delay)));
-            let mode = Box::pin(mode_rx.recv());
-            let visibility = Box::pin(visibility_rx.recv());
-            let service = Box::pin(service_event_rx.recv());
-            let first = futures_util::future::select(timer, mode);
-            let second = futures_util::future::select(Box::pin(first), visibility);
-            let _ = futures_util::future::select(Box::pin(second), service).await;
-            if mode_rx.is_closed() || visibility_rx.is_closed() || service_event_rx.is_closed() {
-                break;
-            }
-        }
-    });
-    let weak_update_flow = flow.downgrade();
-    let decode_permits = PREVIEW_DECODE_PERMITS.clone();
-    let decode_cancellation = cancellation.clone();
-    let preview_failures = preview_failures.clone();
-    let service_available_for_render = service_available.clone();
-    glib::MainContext::default().spawn_local(async move {
-        while let Ok(result) = rx.recv().await {
-            let Some(update_flow) = weak_update_flow.upgrade() else {
-                break;
-            };
-            let snapshot = render_runtime.snapshot();
-            if preview_mode(snapshot.work_level, snapshot.periodic_refresh_paused)
-                == PreviewMode::Stopped
-                || !service_available_for_render.get()
-            {
-                busy.set(false);
-                continue;
-            }
-            match result {
-                Ok(snapshot) => {
-                    preview_failures.set(0);
-                    crate::core::error_limiter::recovered("scrcpy-forge:snapshot");
-                    let Some(snapshot) = decode_snapshot(
-                        snapshot,
-                        &handle,
-                        decode_permits.clone(),
-                        decode_cancellation.clone(),
-                    )
-                    .await
-                    else {
-                        busy.set(false);
-                        crate::core::error_limiter::warn(
-                            "scrcpy-forge:decode",
-                            "ScrcpyForge preview decode task failed",
-                        );
-                        continue;
-                    };
-                    let render_started = std::time::Instant::now();
-                    render_snapshot(SnapshotRenderContext {
-                        flow: &update_flow,
-                        device_views: &device_views,
-                        scripts_signature: &scripts_signature,
-                        snapshot,
-                        client: &client,
-                        handle: &handle,
-                        devices_config: devices_cfg.as_ref(),
-                        scripts_config: scripts_cfg.as_ref(),
-                        page_config: &cfg,
-                        preview_width,
-                        preview_height,
-                        cancellation: decode_cancellation.clone(),
-                    });
-                    let render_elapsed = render_started.elapsed();
-                    if render_elapsed >= Duration::from_millis(100) {
-                        tracing::warn!(
-                            elapsed_ms = render_elapsed.as_millis() as u64,
-                            "ScrcpyForge GTK projection exceeded budget"
-                        );
-                    }
-                }
-                Err(error) => {
-                    preview_failures.set(preview_failures.get().saturating_add(1));
-                    scripts_signature.set(0);
-                    crate::core::error_limiter::warn(
-                        "scrcpy-forge:snapshot",
-                        format!("ScrcpyForge snapshot failed: {error}"),
-                    );
-                }
-            }
-            // Keep the request gate closed until worker-side decode and the
-            // main-thread widget projection both finish. Otherwise a second
-            // snapshot can overtake this one while it is still being decoded.
-            busy.set(false);
-        }
-    });
-
+    let notice = Label::new(None);
+    notice.set_wrap(true);
+    notice.set_margin_start(8);
+    notice.set_margin_end(8);
+    notice.add_css_class("settings-desc");
+    notice.set_visible(false);
+    let root = GtkBox::new(Orientation::Vertical, 0);
+    root.append(&notice);
+    root.append(&flow);
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_vexpand(true);
-    scroll.set_child(Some(&flow));
-    scroll
-}
-
-fn backend_card(card: &CardConfig, context: &BackendContext) -> GtkBox {
-    let cfg = &context.config;
-    let client = context.client.clone();
-    let daemon = context.daemon.clone();
-    let handle = context.handle.clone();
-    let runtime = context.runtime.clone();
-    let cancellation = context.cancellation.clone();
-    let service_available = context.service_available.clone();
-    let service_event_tx = context.service_event_tx.clone();
-    let card_shell = shell(card, cfg);
-    let card_box = card_shell.root;
-    let body = card_shell.body;
-    let status = Label::new(Some("检查中…"));
-    status.update_property(&[gtk::accessible::Property::Label("ScrcpyForge 服务状态")]);
-    status.set_halign(Align::Start);
-    status.set_hexpand(true);
-    let toggle = Switch::new();
-    toggle.update_property(&[gtk::accessible::Property::Label(
-        "启用或停止 ScrcpyForge 服务",
-    )]);
-    toggle.set_tooltip_text(Some("启动或停止 ScrcpyForge 外部服务"));
-    let row = GtkBox::new(Orientation::Horizontal, 8);
-    row.append(&status);
-    row.append(&toggle);
-    body.append(&row);
-    let endpoint = Entry::new();
-    endpoint.update_property(&[gtk::accessible::Property::Label("无线设备地址")]);
-    endpoint.set_placeholder_text(Some("设备地址:端口"));
-    endpoint.set_hexpand(true);
-    let connect = Button::with_label("连接无线设备");
-    connect.update_property(&[gtk::accessible::Property::Label("连接无线设备")]);
-    let connect_row = GtkBox::new(Orientation::Vertical, 5);
-    connect_row.set_hexpand(true);
-    endpoint.set_width_chars(1);
-    connect.set_hexpand(true);
-    connect_row.append(&endpoint);
-    connect_row.append(&connect);
-    body.append(&connect_row);
-    let (connect_tx, connect_rx) = async_channel::bounded(1);
-    let connect_lease = Rc::new(RefCell::new(None));
-    connect.connect_clicked({
-        let client = client.clone();
-        let handle = handle.clone();
-        let endpoint = endpoint.clone();
-        let connect_tx = connect_tx.clone();
-        let runtime = runtime.clone();
-        let connect_lease = connect_lease.clone();
-        let cancellation = cancellation.clone();
-        move |button| {
-            let value = endpoint.text().trim().to_owned();
-            if value.is_empty() || connect_lease.borrow().is_some() {
-                return;
-            }
-            button.set_sensitive(false);
-            connect_lease.replace(Some(runtime.begin_interaction(Duration::from_secs(30))));
-            let client = client.clone();
-            let tx = connect_tx.clone();
-            let cancellation = cancellation.clone();
-            handle.spawn(async move {
-                let Some(result) = until_shutdown(client.connect(&value), cancellation).await
-                else {
-                    return;
-                };
-                let _ = tx.try_send(
-                    result
-                        .map(|_| format!("已连接 {value}"))
-                        .map_err(|e| e.to_string()),
-                );
-            });
-        }
+    scroll.set_child(Some(&root));
+    let (refresh_tx, refresh_rx) = async_channel::bounded::<()>(1);
+    let (health_tx, health_rx) = async_channel::bounded::<()>(1);
+    let available = Rc::new(Cell::new(false));
+    let epoch = Rc::new(Cell::new(0_u64));
+    let controls = controls::Context {
+        client: client.clone(),
+        handle: handle.clone(),
+        runtime: runtime.clone(),
+        cancellation: token.clone(),
+        wake: refresh_tx.clone(),
+        available,
+        epoch,
+    };
+    let context = Rc::new(BuildContext {
+        client: client.clone(),
+        handle: handle.clone(),
+        runtime: runtime.clone(),
+        token: token.clone(),
+        backend: backend.clone(),
+        wake: refresh_tx.clone(),
+        controls,
+        views: Default::default(),
+        streams: Default::default(),
+        events: Default::default(),
+        preview_cancel: Default::default(),
     });
-    glib::MainContext::default().spawn_local({
-        let weak_status = status.downgrade();
-        let weak_connect = connect.downgrade();
-        let connect_lease = connect_lease.clone();
-        async move {
-            while let Ok(result) = connect_rx.recv().await {
-                connect_lease.borrow_mut().take();
-                let (Some(status), Some(connect)) = (weak_status.upgrade(), weak_connect.upgrade())
-                else {
-                    break;
-                };
-                connect.set_sensitive(true);
-                status.set_text(&result.unwrap_or_else(|e| format!("连接失败：{e}")));
-            }
-        }
-    });
-    let changing = Rc::new(Cell::new(false));
-    let (stop_done_tx, stop_done_rx) = async_channel::bounded::<()>(1);
-    let toggle_cancellation = cancellation.clone();
-    let toggle_service_available = service_available.clone();
-    let toggle_service_event_tx = service_event_tx.clone();
-    toggle.connect_active_notify({
-        let daemon = daemon.clone();
-        let status = status.clone();
-        let cfg = cfg.clone();
-        let changing = changing.clone();
-        let client = client.clone();
-        let handle = handle.clone();
-        let stop_done_tx = stop_done_tx.clone();
-        move |toggle| {
-            if changing.get() {
-                return;
-            }
-            if toggle.is_active() {
-                if let Err(error) = daemon.start(&cfg.daemon_program, &cfg.daemon_args) {
-                    status.set_text(&format!("启动失败：{error}"));
-                    changing.set(true);
-                    toggle.set_active(false);
-                    changing.set(false);
-                } else {
-                    status.set_text("正在启动…");
-                }
-            } else {
-                changing.set(true);
-                status.set_text("正在停止…");
-                if toggle_service_available.replace(false) {
-                    let _ = toggle_service_event_tx.try_send(());
-                }
-                let client = client.clone();
-                let cancellation = toggle_cancellation.clone();
-                let child = daemon.take();
-                let stop_done_tx = stop_done_tx.clone();
-                handle.spawn(async move {
-                    // Give the service a chance to close its own sessions
-                    // before terminating the daemon process group. The
-                    // process wait itself is kept off the GTK thread.
-                    let _ = until_shutdown(client.shutdown(), cancellation).await;
-                    if let Some(child) = child {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            super::service::stop_child_blocking(child);
-                        })
-                        .await;
-                    }
-                    let _ = stop_done_tx.try_send(());
-                });
-            }
-        }
-    });
-    let weak_stop_status = status.downgrade();
-    let stop_changing = changing.clone();
-    glib::MainContext::default().spawn_local(async move {
-        while stop_done_rx.recv().await.is_ok() {
-            let Some(status) = weak_stop_status.upgrade() else {
-                break;
-            };
-            stop_changing.set(false);
-            status.set_text("已停止");
-        }
-    });
-    let (tx, rx) = async_channel::bounded(1);
-    let health_shutdown = tx.clone();
-    let mode_rx = runtime.subscribe();
-    let (visible_tx, visible_rx) = async_channel::bounded::<()>(1);
-    status.connect_map({
-        let visible_tx = visible_tx.clone();
-        move |_| {
-            let _ = visible_tx.try_send(());
-        }
-    });
-    let visible_shutdown = visible_tx.clone();
-    status.connect_unmap(move |_| {
-        let _ = visible_tx.try_send(());
-    });
-    status.connect_destroy(move |_| {
-        visible_shutdown.close();
-        health_shutdown.close();
-    });
-    let weak_status = status.downgrade();
-    let weak_toggle = toggle.downgrade();
-    let base_interval = cfg.health_interval_seconds.max(1);
-    let health_failures = Rc::new(Cell::new(0_u32));
-    let health_failures_for_poll = health_failures.clone();
-    let health_cancellation = cancellation.clone();
-    glib::MainContext::default().spawn_local(async move {
-        loop {
-            let (Some(status), Some(toggle)) = (weak_status.upgrade(), weak_toggle.upgrade())
-            else {
-                break;
-            };
-            let snapshot = runtime.snapshot();
-            let mode = preview_mode(snapshot.work_level, snapshot.periodic_refresh_paused);
-            if changing.get() {
-                health_failures_for_poll.set(0);
-            } else if !toggle.is_active() {
-                health_failures_for_poll.set(0);
-                if service_available.replace(false) {
-                    let _ = service_event_tx.try_send(());
-                }
-                status.set_text("已停止");
-            } else if status.is_mapped() && mode != PreviewMode::Stopped {
-                let client = client.clone();
-                let tx = tx.clone();
-                let health_cancellation = health_cancellation.clone();
-                handle.spawn(async move {
-                    let Some(healthy) = until_shutdown(client.healthy(), health_cancellation).await
-                    else {
-                        tx.close();
-                        return;
-                    };
-                    let _ = tx.try_send(healthy);
-                });
-                if let Ok(healthy) = rx.recv().await {
-                    if healthy {
-                        health_failures_for_poll.set(0);
-                    } else {
-                        health_failures_for_poll
-                            .set(health_failures_for_poll.get().saturating_add(1));
-                    }
-                    if service_available.replace(healthy) != healthy {
-                        let _ = service_event_tx.try_send(());
-                    }
-                    status.set_text(if healthy { "运行中" } else { "已停止" });
-                    changing.set(true);
-                    toggle.set_active(healthy);
-                    changing.set(false);
-                }
-            }
-            let toggle_active = toggle.is_active();
-            drop(status);
-            drop(toggle);
-            let delay = if !toggle_active {
-                3600
-            } else {
-                match mode {
-                    PreviewMode::Full => base_interval,
-                    PreviewMode::Reduced => base_interval.saturating_mul(3),
-                    PreviewMode::MetadataOnly => base_interval.saturating_mul(4),
-                    PreviewMode::Stopped => 3600,
-                }
-            };
-            let delay = preview_retry_delay(delay, health_failures_for_poll.get());
-            let timer = Box::pin(glib::timeout_future(Duration::from_secs(delay)));
-            let mode = Box::pin(mode_rx.recv());
-            let visible = Box::pin(visible_rx.recv());
-            let first = futures_util::future::select(timer, mode);
-            let _ = futures_util::future::select(Box::pin(first), visible).await;
-            if mode_rx.is_closed() || visible_rx.is_closed() || rx.is_closed() {
-                break;
-            }
-        }
-    });
-    card_box
-}
-
-fn render_snapshot(context: SnapshotRenderContext<'_>) {
-    let SnapshotRenderContext {
-        flow,
-        device_views,
-        scripts_signature,
-        snapshot,
-        client,
-        handle,
-        devices_config,
-        scripts_config,
-        page_config,
-        preview_width,
-        preview_height,
-        cancellation,
-    } = context;
-    let serials: std::collections::HashSet<&str> = snapshot
-        .devices
-        .iter()
-        .map(|(device, _)| device.serial.as_str())
-        .collect();
-    let mut views = device_views.borrow_mut();
-    let removed: Vec<String> = views
-        .keys()
-        .filter(|serial| !serials.contains(serial.as_str()))
-        .cloned()
-        .collect();
-    for serial in removed {
-        if let Some(pair) = views.remove(&serial) {
-            flow.remove(&pair.preview_card);
-            flow.remove(&pair.scripts_card);
-        }
-    }
-    for (device, png) in &snapshot.devices {
-        let Some(preview_config) = devices_config else {
-            continue;
-        };
-        let Some(script_config) = scripts_config else {
-            continue;
-        };
-        let pair = views.entry(device.serial.clone()).or_insert_with(|| {
-            let preview = DevicePreviewWidgets::new(preview_width, preview_height);
-            let preview_shell = shell(preview_config, page_config);
-            preview_shell.body.append(&preview.root);
-            let script_shell = shell(script_config, page_config);
-            flow.append(&preview_shell.root);
-            flow.append(&script_shell.root);
-            DevicePairWidgets {
-                preview,
-                preview_card: preview_shell.root,
-                scripts_card: script_shell.root,
-                scripts_body: script_shell.body,
-            }
-        });
-        pair.preview
-            .update(device, png.as_ref(), snapshot.metrics.get(&device.serial));
-    }
-
-    let signature = script_state_signature(&snapshot);
-    if signature != scripts_signature.get() {
-        scripts_signature.set(signature);
-        for (device, _) in &snapshot.devices {
-            if let Some(pair) = views.get(&device.serial) {
-                clear(&pair.scripts_body);
-                pair.scripts_body.append(&script_controls(
-                    device.clone(),
-                    &snapshot,
+    let mut widgets = None;
+    let mut devices_cfg = None;
+    let mut scripts_cfg = None;
+    for card in cards {
+        match card.role.as_str() {
+            "backend" => {
+                let view = backend::Widgets::new(
+                    &cfg,
+                    &backend,
                     client.clone(),
                     handle.clone(),
-                    cancellation.clone(),
-                ));
+                    application.clone(),
+                );
+                let shell = shell(&card, &cfg);
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                row.append(&view.status);
+                row.append(&view.toggle);
+                shell.body.append(&row);
+                shell.body.append(&view.connect);
+                super::pairing::attach(
+                    &view.connect,
+                    client.clone(),
+                    handle.clone(),
+                    runtime.clone(),
+                    token.clone(),
+                    refresh_tx.clone(),
+                    backend.available.clone(),
+                );
+                flow.append(&shell.root);
+                widgets = Some(view);
             }
+            "devices" => devices_cfg = Some(card),
+            "scripts" => scripts_cfg = Some(card),
+            _ => {}
         }
     }
+    // Visibility and work-level changes cancel data work immediately. Merely
+    // moving between tabs is not a reason to stop the application-owned daemon.
+    flow.connect_map({
+        let refresh = refresh_tx.clone();
+        let health = health_tx.clone();
+        move |_| {
+            wake(&refresh);
+            wake(&health);
+        }
+    });
+    flow.connect_unmap({
+        let context = context.clone();
+        let health = health_tx.clone();
+        move |_| {
+            cancel_preview(&context.preview_cancel);
+            context.streams.borrow_mut().stop();
+            context.events.borrow_mut().stop();
+            release_textures(&context.views);
+            wake(&context.wake);
+            wake(&health);
+        }
+    });
+    flow.connect_destroy({
+        let token = token.clone();
+        let refresh = refresh_tx.clone();
+        let health = health_tx.clone();
+        move |_| {
+            token.cancel();
+            refresh.close();
+            health.close();
+        }
+    });
+    scroll.vadjustment().connect_value_changed({
+        let refresh = refresh_tx.clone();
+        move |_| wake(&refresh)
+    });
+    scroll.vadjustment().connect_changed({
+        let refresh = refresh_tx.clone();
+        move |_| wake(&refresh)
+    });
+    // Forward only meaningful policy transitions, not every battery/clock tick.
+    let mode_rx = runtime.subscribe();
+    let backend_rx = backend.subscribe();
+    glib::MainContext::default().spawn_local({
+        let context=context.clone();let health=health_tx.clone();
+        async move {
+            let mut previous=current_mode(&context.runtime);
+            loop {
+                tokio::select! {
+                    _ = context.token.cancelled() => break,
+                    result = mode_rx.recv() => {
+                        if result.is_err() { break; }
+                        let mode = current_mode(&context.runtime);
+                        if mode != previous {
+                            previous=mode;
+                            cancel_preview(&context.preview_cancel);
+                            context.streams.borrow_mut().stop();
+                            wake(&context.wake);
+                            wake(&health);
+                        }
+                    },
+                    result = backend_rx.recv() => {
+                        if result.is_err() { break; }
+                        if !context.backend.available.get() {
+                            cancel_preview(&context.preview_cancel);
+                            context.streams.borrow_mut().stop();
+                            if context.controls.available.replace(false) {
+                                context.controls.epoch.set(context.controls.epoch.get().wrapping_add(1));
+                            }
+                        }
+                        wake(&context.wake);
+                        wake(&health);
+                    }
+                }
+            }
+        }
+    });
+    start_health_loop(
+        flow.downgrade(),
+        context.clone(),
+        widgets,
+        cfg.is_local(),
+        cfg.health_interval_seconds,
+        health_rx,
+    );
+    start_refresh_loop(
+        PageProjection {
+            flow: flow.downgrade(),
+            scroll: scroll.downgrade(),
+            notice: notice.downgrade(),
+            cfg,
+            devices_cfg,
+            scripts_cfg,
+        },
+        context,
+        refresh_rx,
+    );
+    Ok(scroll)
+}
+
+fn start_health_loop(
+    flow: glib::WeakRef<FlowBox>,
+    context: Rc<BuildContext>,
+    widgets: Option<backend::Widgets>,
+    local: bool,
+    base: u64,
+    rx: async_channel::Receiver<()>,
+) {
+    glib::MainContext::default().spawn_local(async move{
+        let mut failures=0_u32;
+        'outer:loop{
+            let Some(widget)=flow.upgrade()else{break;};let mapped=widget.is_mapped();drop(widget);let mode=current_mode(&context.runtime);
+            if let Some(w)=&widgets{w.sync(&context.backend,local);}
+            if mapped&&mode!=PreviewMode::Stopped&&context.backend.should_probe(){
+                let epoch=context.backend.epoch.get();let client=context.client.clone();let mut task=context.handle.spawn(async move{client.healthy().await});
+                let result=loop {tokio::select!{
+                    _=context.token.cancelled()=>{task.abort();break 'outer;},
+                    result=&mut task=>break result,
+                    event=rx.recv()=>{
+                        if event.is_err(){task.abort();break 'outer;}
+                        let interrupted = !flow.upgrade().is_some_and(|w|w.is_mapped())
+                            || current_mode(&context.runtime)==PreviewMode::Stopped
+                            || context.backend.epoch.get()!=epoch || !context.backend.should_probe();
+                        if interrupted {task.abort();continue 'outer;}
+                    },
+                }};
+                let healthy=result.unwrap_or(false);failures=if healthy{0}else{failures.saturating_add(1)};
+                context.backend.apply_probe(epoch,healthy);
+                if let Some(w)=&widgets{w.sync(&context.backend,local);}
+            }
+            let delay=if !mapped||mode==PreviewMode::Stopped||!context.backend.should_probe(){Duration::from_secs(3600)}else{retry_delay(match mode{PreviewMode::Full=>base,PreviewMode::Reduced=>base.saturating_mul(3),_=>base.saturating_mul(4)},failures)};
+            tokio::select!{_=context.token.cancelled()=>break,_=glib::timeout_future(delay)=>{},event=rx.recv()=>if event.is_err(){break;}}
+        }
+    });
+}
+
+fn active_mode(flow: &glib::WeakRef<FlowBox>, context: &BuildContext) -> Option<PreviewMode> {
+    let mode = current_mode(&context.runtime);
+    (context.backend.available.get()
+        && !context.token.is_cancelled()
+        && mode != PreviewMode::Stopped
+        && flow.upgrade().is_some_and(|w| w.is_mapped()))
+    .then_some(mode)
+}
+fn make_unavailable(context: &BuildContext) {
+    if context.controls.available.replace(false) {
+        context
+            .controls
+            .epoch
+            .set(context.controls.epoch.get().wrapping_add(1));
+    }
+    for pair in context.views.borrow().values() {
+        pair.unavailable();
+    }
+    cancel_preview(&context.preview_cancel);
+    context.streams.borrow_mut().stop();
+}
+fn set_notice(notice: &glib::WeakRef<Label>, text: &str) {
+    if let Some(label) = notice.upgrade() {
+        label.set_text(text);
+        label.set_visible(!text.is_empty());
+    }
+}
+struct PageProjection {
+    flow: glib::WeakRef<FlowBox>,
+    scroll: glib::WeakRef<gtk::ScrolledWindow>,
+    notice: glib::WeakRef<Label>,
+    cfg: ScrcpyForgeConfig,
+    devices_cfg: Option<CardConfig>,
+    scripts_cfg: Option<CardConfig>,
+}
+fn start_refresh_loop(
+    projection: PageProjection,
+    context: Rc<BuildContext>,
+    rx: async_channel::Receiver<()>,
+) {
+    let PageProjection {
+        flow,
+        scroll,
+        notice,
+        cfg,
+        devices_cfg,
+        scripts_cfg,
+    } = projection;
+    glib::MainContext::default().spawn_local(async move{
+        let mut backend_epoch=None;let mut failures=0_u32;let mut last_preview:Option<Instant>=None;let mut last_targets=HashSet::new();let mut previous_mode=None;
+        let size=preview::Size::for_card((cfg.card_width-20).max(1),cfg.preview_height);
+        'outer:loop{
+            if context.token.is_cancelled(){break;}
+            let epoch=context.backend.epoch.get();
+            if backend_epoch!=Some(epoch){backend_epoch=Some(epoch);make_unavailable(&context);context.client.reset().await;last_preview=None;last_targets.clear();}
+            let Some(mode)=active_mode(&flow,&context)else{
+                context.events.borrow_mut().stop();context.streams.borrow_mut().stop();cancel_preview(&context.preview_cancel);release_textures(&context.views);last_preview=None;last_targets.clear();previous_mode=None;
+                if !context.backend.available.get(){make_unavailable(&context);set_notice(&notice,"SF 服务不可用，设备状态待同步");}
+                tokio::select!{_=context.token.cancelled()=>break,event=rx.recv()=>if event.is_err(){break;}}
+                continue;
+            };
+            if previous_mode!=Some(mode){cancel_preview(&context.preview_cancel);last_preview=None;last_targets.clear();previous_mode=Some(mode);}
+            let any_data=devices_cfg.is_some()||scripts_cfg.is_some();
+            if !any_data {context.events.borrow_mut().stop();tokio::select!{_=context.token.cancelled()=>break,event=rx.recv()=>if event.is_err(){break;}}continue;}
+            context.events.borrow_mut().sync(true,&context.controls);
+            let revision=context.client.revision();let client=context.client.clone();let mut task=context.handle.spawn(async move{client.snapshot().await});
+            let result=loop {tokio::select!{
+                _=context.token.cancelled()=>{task.abort();break 'outer;},
+                result=&mut task=>break result,
+                event=rx.recv()=>{
+                    if event.is_err(){task.abort();break 'outer;}
+                    let interrupted = active_mode(&flow,&context)!=Some(mode) || context.backend.epoch.get()!=epoch || context.client.revision()!=revision;
+                    if interrupted {task.abort();continue 'outer;}
+                },
+            }};
+            if active_mode(&flow,&context)!=Some(mode)||context.backend.epoch.get()!=epoch||context.client.revision()!=revision{continue;}
+            match result{
+                Ok(Ok(snapshot))=>{
+                    failures=0;crate::core::error_limiter::recovered("scrcpy-forge:snapshot");context.controls.available.set(true);
+                    set_notice(&notice,if snapshot.partial(){"部分服务数据暂不可用，相关操作已暂停"}else{""});
+                    let Some(flow_widget)=flow.upgrade()else{break;};let Some(scroll_widget)=scroll.upgrade()else{break;};
+                    let changed=render_snapshot(&flow_widget,&context,&snapshot,devices_cfg.as_ref(),scripts_cfg.as_ref(),&cfg);
+                    if changed{let wake_tx=context.wake.clone();glib::timeout_add_local_once(Duration::from_millis(60),move||wake(&wake_tx));}
+                    let plan=preview_plan(&scroll_widget,&context,&snapshot,mode,size);
+                    let interval=Duration::from_secs(cfg.preview_interval_seconds.saturating_mul(if mode==PreviewMode::Reduced{3}else{1}));
+                    if plan.targets!=last_targets||last_preview.is_none_or(|last|last.elapsed()>=interval){
+                        cancel_preview(&context.preview_cancel);last_targets=plan.targets;last_preview=Some(Instant::now());
+                        if !plan.jobs.is_empty()||!plan.metric_devices.is_empty(){start_preview_round(context.clone(),scroll.clone(),plan.jobs,plan.metric_devices,size);}
+                    }
+                },
+                error=>{failures=failures.saturating_add(1);make_unavailable(&context);last_preview=None;last_targets.clear();let message=match error{Ok(Err(e))=>e.to_string(),Err(e)=>e.to_string(),_=>String::new()};set_notice(&notice,&format!("SF 数据刷新失败：{message}"));crate::core::error_limiter::warn("scrcpy-forge:snapshot",format!("ScrcpyForge snapshot failed: {message}"));}
+            }
+            // Device/session metadata is cheap and cached. Preview frames are
+            // independent: a slow phone cannot block healthy cards or controls.
+            let delay=retry_delay(match mode{PreviewMode::Full=>cfg.preview_interval_seconds,PreviewMode::Reduced=>cfg.preview_interval_seconds.saturating_mul(3),_=>cfg.preview_interval_seconds.saturating_mul(8)},failures);
+            tokio::select!{_=context.token.cancelled()=>break,_=glib::timeout_future(delay)=>{},event=rx.recv()=>if event.is_err(){break;}}
+        }
+        cancel_preview(&context.preview_cancel);context.streams.borrow_mut().stop();context.events.borrow_mut().stop();
+    });
 }
 
 struct DevicePairWidgets {
-    preview: DevicePreviewWidgets,
-    preview_card: GtkBox,
-    scripts_card: GtkBox,
-    scripts_body: GtkBox,
+    gate: Rc<controls::Gate>,
+    preview: Option<(GtkBox, DevicePreviewWidgets)>,
+    scripts: Option<(GtkBox, Rc<controls::Scripts>)>,
+}
+impl DevicePairWidgets {
+    fn unavailable(&self) {
+        if let Some((_, preview)) = &self.preview {
+            preview.unavailable();
+        }
+        if let Some((_, scripts)) = &self.scripts {
+            scripts.unavailable();
+        }
+    }
+}
+fn render_snapshot(
+    flow: &FlowBox,
+    context: &BuildContext,
+    snapshot: &Snapshot,
+    devices_cfg: Option<&CardConfig>,
+    scripts_cfg: Option<&CardConfig>,
+    cfg: &ScrcpyForgeConfig,
+) -> bool {
+    let keys = snapshot
+        .devices
+        .iter()
+        .map(Device::key)
+        .collect::<HashSet<_>>();
+    let mut views = context.views.borrow_mut();
+    let removed = views
+        .keys()
+        .filter(|k| !keys.contains(k.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut changed = !removed.is_empty();
+    for key in removed {
+        if let Some(pair) = views.remove(&key) {
+            if let Some((card, _)) = pair.preview {
+                flow.remove(&card);
+            }
+            if let Some((card, _)) = pair.scripts {
+                flow.remove(&card);
+            }
+        }
+    }
+    for device in &snapshot.devices {
+        let pair = views.entry(device.key().to_owned()).or_insert_with(|| {
+            changed = true;
+            let gate = Rc::new(controls::Gate::default());
+            let preview = devices_cfg.map(|card| {
+                let preview = DevicePreviewWidgets::new(
+                    device.key(),
+                    &context.controls,
+                    gate.clone(),
+                    (cfg.card_width - 20).max(1),
+                    cfg.preview_height,
+                );
+                let shell = shell(card, cfg);
+                shell.body.append(&preview.root);
+                flow.append(&shell.root);
+                (shell.root, preview)
+            });
+            let scripts = scripts_cfg.map(|card| {
+                let scripts = controls::Scripts::new(device.key(), &context.controls, gate.clone());
+                let shell = shell(card, cfg);
+                shell.body.append(&scripts.root);
+                flow.append(&shell.root);
+                (shell.root, scripts)
+            });
+            DevicePairWidgets {
+                gate,
+                preview,
+                scripts,
+            }
+        });
+        pair.gate.update_route(device, snapshot);
+        if let Some((_, preview)) = &pair.preview {
+            preview.update(
+                device,
+                snapshot.session(device),
+                snapshot.has_session(device),
+                snapshot.sessions_available,
+            );
+        }
+        if let Some((_, scripts)) = &pair.scripts {
+            scripts.update(device, snapshot);
+        }
+    }
+    changed
+}
+
+struct PreviewJob {
+    device: Device,
+    session: Option<SessionState>,
+    has_session: bool,
+    generation: String,
+    known_hash: Option<u64>,
+}
+struct PreviewPlan {
+    targets: HashSet<String>,
+    jobs: Vec<PreviewJob>,
+    metric_devices: Vec<Device>,
+}
+fn visible(picture: &Picture, scroll: &gtk::ScrolledWindow) -> bool {
+    if !picture.is_mapped() || scroll.width() <= 0 || scroll.height() <= 0 {
+        return false;
+    }
+    picture.compute_bounds(scroll).is_some_and(|r| {
+        r.width() > 0.0
+            && r.height() > 0.0
+            && r.x() < scroll.width() as f32
+            && r.y() < scroll.height() as f32
+            && r.x() + r.width() > 0.0
+            && r.y() + r.height() > 0.0
+    })
+}
+fn release_textures(views: &Views) {
+    for pair in views.borrow().values() {
+        if let Some((_, preview)) = &pair.preview {
+            preview.clear_frame();
+        }
+    }
+}
+fn preview_plan(
+    scroll: &gtk::ScrolledWindow,
+    context: &BuildContext,
+    snapshot: &Snapshot,
+    mode: PreviewMode,
+    size: preview::Size,
+) -> PreviewPlan {
+    let mut plan = PreviewPlan {
+        targets: HashSet::new(),
+        jobs: vec![],
+        metric_devices: vec![],
+    };
+    let mut streams = vec![];
+    let mut count = 0;
+    let views = context.views.borrow();
+    for device in &snapshot.devices {
+        let Some((_, v)) = views.get(device.key()).and_then(|p| p.preview.as_ref()) else {
+            continue;
+        };
+        let session = snapshot.session(device);
+        let has_session = snapshot.has_session(device);
+        let requested_mode = session
+            .map(|s| s.preview_mode.as_str())
+            .unwrap_or("five_seconds");
+        let allowed = matches!(mode, PreviewMode::Full | PreviewMode::Reduced)
+            && device.online()
+            && snapshot.sessions_available
+            && (!has_session || session.is_some())
+            && requested_mode != "off"
+            && visible(&v.picture, scroll)
+            && count < preview::MAX_VISIBLE_PREVIEWS;
+        if !allowed {
+            v.clear_frame();
+            if device.online() && requested_mode != "off" {
+                v.frame_status.set_text("预览已暂停");
+            }
+            continue;
+        }
+        count += 1;
+        let generation = v.generation.borrow().clone();
+        plan.targets
+            .insert(format!("{}|{generation}|{mode:?}", device.key()));
+        if has_session {
+            plan.metric_devices.push(device.clone());
+        }
+        if mode == PreviewMode::Full && has_session && requested_mode == "realtime" {
+            streams.push(live::Target {
+                key: device.key().into(),
+                generation,
+                picture: v.picture.clone(),
+                status: v.frame_status.clone(),
+                hash: v.frame_hash.clone(),
+                size,
+            });
+        } else {
+            plan.jobs.push(PreviewJob {
+                device: device.clone(),
+                session: session.cloned(),
+                has_session,
+                generation,
+                known_hash: v.frame_hash.get(),
+            });
+        }
+    }
+    drop(views);
+    context
+        .streams
+        .borrow_mut()
+        .sync(streams, &context.client, &context.handle, &context.token);
+    plan
+}
+enum PreviewUpdate {
+    Frame {
+        key: String,
+        generation: String,
+        result: anyhow::Result<(u64, Option<gtk::gdk::Texture>, Option<u64>)>,
+    },
+    Metrics(HashMap<String, SessionMetrics>),
+}
+fn start_preview_round(
+    context: Rc<BuildContext>,
+    scroll: glib::WeakRef<gtk::ScrolledWindow>,
+    jobs: Vec<PreviewJob>,
+    metric_devices: Vec<Device>,
+    size: preview::Size,
+) {
+    let token = context.token.child_token();
+    *context.preview_cancel.borrow_mut() = Some(token.clone());
+    let (tx, rx) = async_channel::bounded(preview::MAX_VISIBLE_PREVIEWS + 1);
+    let client = context.client.clone();
+    let worker_token = token.clone();
+    let metrics_tx = tx.clone();
+    let metrics_token = token.clone();
+    let metrics_client = client.clone();
+    context.handle.spawn(async move{if !metric_devices.is_empty(){tokio::select!{_=metrics_token.cancelled()=>{},metrics=metrics_client.metrics(&metric_devices)=>{let _=metrics_tx.try_send(PreviewUpdate::Metrics(metrics));}}}});
+    context.handle.spawn(async move{
+        let mut pending=futures_util::stream::iter(jobs).map(|job|{let client=client.clone();let token=worker_token.clone();async move{
+            let result=async {let frame=client.preview(&job.device,job.session.as_ref(),job.has_session).await?;
+                if job.known_hash==Some(frame.hash){return Ok((frame.hash,None,frame.age_ms));}
+                let texture=preview::decode(frame.bytes,size,token).await?;Ok((frame.hash,Some(texture),frame.age_ms))}.await;
+            PreviewUpdate::Frame{key:job.device.key().into(),generation:job.generation,result}
+        }}).buffer_unordered(4);
+        // Overall deadline bounds work even when several devices are slow.
+        let deadline=tokio::time::sleep(Duration::from_secs(8));tokio::pin!(deadline);
+        loop {tokio::select!{_=worker_token.cancelled()=>break,_=&mut deadline=>break,result=pending.next()=>match result{Some(update)=>{let _=tx.try_send(update);},None=>break}}}
+    });
+    glib::MainContext::default().spawn_local(async move{
+        loop{let update=tokio::select!{_=token.cancelled()=>break,result=rx.recv()=>match result{Ok(update)=>update,Err(_)=>break}};
+            if token.is_cancelled()||!context.backend.available.get()||!matches!(current_mode(&context.runtime),PreviewMode::Full|PreviewMode::Reduced){break;}
+            let Some(scroll)=scroll.upgrade()else{break;};let views=context.views.borrow();
+            match update{
+                PreviewUpdate::Frame{key,generation,result}=>{let Some((_,v))=views.get(&key).and_then(|pair|pair.preview.as_ref())else{continue;};if *v.generation.borrow()!=generation||!visible(&v.picture,&scroll){continue;}
+                    match result{Ok((hash,texture,age))=>{if let Some(texture)=texture{v.picture.set_paintable(Some(&texture));}v.frame_hash.set(Some(hash));v.frame_status.set_text(if age.is_some_and(|age|age>10_000){"画面未更新（静止或暂未收到新帧）"}else{""});},Err(_)=>v.frame_status.set_text("预览暂不可用，等待重试")}
+                },
+                PreviewUpdate::Metrics(metrics)=>{for pair in views.values(){if let Some((_,v))=&pair.preview{let serial=v.serial.borrow();let key=v.key.as_str();v.update_metrics(metrics.get(key).or_else(||metrics.get(serial.as_str())));}}}
+            }
+        }
+    });
 }
 
 struct DevicePreviewWidgets {
@@ -717,26 +655,35 @@ struct DevicePreviewWidgets {
     picture: Picture,
     label: Label,
     details: Label,
-    frame_hash: Cell<u64>,
+    frame_status: Label,
+    frame_hash: Rc<Cell<Option<u64>>>,
+    generation: RefCell<String>,
+    serial: RefCell<String>,
+    key: String,
+    mode: Rc<controls::Choice>,
+    quality: Rc<controls::Choice>,
 }
 impl DevicePreviewWidgets {
-    fn new(preview_width: i32, preview_height: i32) -> Self {
+    fn new(
+        target: &str,
+        context: &controls::Context,
+        gate: Rc<controls::Gate>,
+        width: i32,
+        height: i32,
+    ) -> Self {
         let root = GtkBox::new(Orientation::Vertical, 5);
         let picture = Picture::new();
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Contain);
         picture.set_halign(Align::Fill);
         picture.set_hexpand(true);
-        // Image textures report their pixel dimensions as natural size. Put the
-        // picture behind a non-propagating viewport so a 1080px frame cannot
-        // widen the FlowBox card beyond its configured logical width.
-        let picture_view = gtk::ScrolledWindow::new();
-        picture_view.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
-        picture_view.set_propagate_natural_width(false);
-        picture_view.set_propagate_natural_height(false);
-        picture_view.set_size_request(preview_width, preview_height);
-        picture_view.set_child(Some(&picture));
-        root.append(&picture_view);
+        let viewport = gtk::ScrolledWindow::new();
+        viewport.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        viewport.set_propagate_natural_width(false);
+        viewport.set_propagate_natural_height(false);
+        viewport.set_size_request(width, height.max(1));
+        viewport.set_child(Some(&picture));
+        root.append(&viewport);
         let label = Label::new(None);
         label.set_wrap(true);
         label.set_max_width_chars(20);
@@ -746,270 +693,113 @@ impl DevicePreviewWidgets {
         details.add_css_class("settings-desc");
         details.set_wrap(true);
         details.set_max_width_chars(24);
+        details.set_visible(false);
         root.append(&details);
+        let frame_status = Label::new(None);
+        frame_status.set_wrap(true);
+        frame_status.set_max_width_chars(24);
+        frame_status.add_css_class("settings-desc");
+        root.append(&frame_status);
+        let status = Label::new(None);
+        status.set_wrap(true);
+        status.set_max_width_chars(24);
+        let mode = controls::Choice::new(
+            target,
+            controls::Kind::PreviewMode,
+            &status,
+            context,
+            gate.clone(),
+        );
+        let quality = controls::Choice::new(
+            target,
+            controls::Kind::PreviewProfile,
+            &status,
+            context,
+            gate,
+        );
+        root.append(&mode.widget);
+        root.append(&quality.widget);
+        root.append(&status);
         Self {
             root,
             picture,
             label,
             details,
-            frame_hash: Cell::new(0),
+            frame_status,
+            frame_hash: Rc::new(Cell::new(None)),
+            generation: Default::default(),
+            serial: Default::default(),
+            key: target.into(),
+            mode,
+            quality,
         }
+    }
+    fn clear_frame(&self) {
+        if self.frame_hash.replace(None).is_some() {
+            self.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        }
+    }
+    fn unavailable(&self) {
+        self.mode.unavailable();
+        self.quality.unavailable();
+        self.clear_frame();
+        self.details.set_visible(false);
+        self.frame_status.set_text("服务不可用，预览暂停");
     }
     fn update(
         &self,
         device: &Device,
-        preview: Option<&DecodedPreview>,
-        metrics: Option<&super::service::SessionMetrics>,
+        session: Option<&SessionState>,
+        has_session: bool,
+        sessions_available: bool,
     ) {
-        if let Some(preview) = preview {
-            if preview.hash != self.frame_hash.get() {
-                self.picture.set_paintable(Some(&preview.texture));
-                self.frame_hash.set(preview.hash);
-            }
-        } else {
-            self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            self.frame_hash.set(0);
+        let mode = session
+            .map(|s| s.preview_mode.as_str())
+            .unwrap_or("five_seconds");
+        let generation = format!(
+            "{}|{}|{mode}|{has_session}",
+            device.serial,
+            session.map(|s| s.session_id.as_str()).unwrap_or("")
+        );
+        if *self.generation.borrow() != generation {
+            self.clear_frame();
+            *self.generation.borrow_mut() = generation;
+            self.details.set_visible(false);
         }
-        let state = if device.state == "device" {
-            "在线"
-        } else {
-            "ADB 离线，预览已暂停"
-        };
+        *self.serial.borrow_mut() = device.serial.clone();
+        let allowed = device.online() && has_session && sessions_available;
+        self.mode
+            .update(session.map(|s| s.preview_mode.as_str()), allowed);
+        self.quality
+            .update(session.map(|s| s.preview_profile.as_str()), allowed);
+        if !device.online() || mode == "off" {
+            self.clear_frame();
+            self.frame_status.set_text(if mode == "off" {
+                "预览已关闭"
+            } else {
+                "预览已暂停"
+            });
+        }
         let model = device.model.as_deref().unwrap_or(&device.serial);
+        self.label.set_text(&format!(
+            "{} · {}",
+            compact_label(model, 24),
+            device.state_label()
+        ));
+        let mut tooltip = device.serial.clone();
+        if !device.aliases.is_empty() {
+            tooltip.push_str(&format!("\n其他连接：{}", device.aliases.join("、")));
+        }
         self.label
-            .set_text(&format!("{} · {state}", compact_label(model, 24)));
-        self.label
-            .set_tooltip_text(Some(&compact_label(&device.serial, 128)));
+            .set_tooltip_text(Some(&compact_label(&tooltip, 320)));
+    }
+    fn update_metrics(&self, metrics: Option<&SessionMetrics>) {
         self.details.set_visible(metrics.is_some());
         if let Some(m) = metrics {
-            self.details.set_text(&format!(
-                "解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS · 帧龄 {:.0}ms\n延迟均值 {:.1} · P50 {:.1} / P95 {:.1} ms · 丢帧 {}",
-                m.decoded_fps,
-                m.preview_fps,
-                m.script_fps,
-                m.latest_frame_age_ms,
-                m.average_script_ms,
-                m.script_p50_ms,
-                m.script_p95_ms,
-                m.dropped_script_frames
-            ));
+            self.details.set_text(&format!("解码 {:.1} · 预览 {:.1} · 脚本 {:.1} FPS · 帧龄 {:.0}ms\n延迟均值 {:.1} · P50 {:.1} / P95 {:.1} ms · 丢帧 {}",m.decoded_fps,m.preview_fps,m.script_fps,m.latest_frame_age_ms,m.average_script_ms,m.script_p50_ms,m.script_p95_ms,m.dropped_script_frames));
         }
     }
 }
-
-fn script_state_signature(snapshot: &DecodedSnapshot) -> u64 {
-    let mut h = DefaultHasher::new();
-    snapshot.scripts.hash(&mut h);
-    snapshot.sessions.hash(&mut h);
-    for (d, _) in &snapshot.devices {
-        d.serial.hash(&mut h);
-        d.state.hash(&mut h);
-        if let Some(m) = snapshot.metrics.get(&d.serial) {
-            m.profile.hash(&mut h);
-            m.preview_profile.hash(&mut h);
-        }
-    }
-    for r in &snapshot.runs {
-        r.serial.hash(&mut h);
-        r.name.hash(&mut h);
-        r.running.hash(&mut h);
-        r.stalled.hash(&mut h);
-        r.error.hash(&mut h);
-    }
-    h.finish()
-}
-
-fn script_controls(
-    device: Device,
-    snapshot: &DecodedSnapshot,
-    client: Client,
-    handle: tokio::runtime::Handle,
-    cancellation: CancellationToken,
-) -> GtkBox {
-    let box_ = GtkBox::new(Orientation::Vertical, 7);
-    let device_serial = device.serial.clone();
-    let profile_client = client.clone();
-    let profile_handle = handle.clone();
-    let name = Label::new(Some(device.model.as_deref().unwrap_or(&device.serial)));
-    name.set_halign(Align::Start);
-    name.set_max_width_chars(20);
-    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    box_.append(&name);
-    let scripts = Rc::new(snapshot.scripts.clone());
-    let script_labels: Vec<String> = scripts.iter().map(|name| compact_label(name, 18)).collect();
-    let script_refs: Vec<&str> = script_labels.iter().map(String::as_str).collect();
-    let combo = DropDown::from_strings(&script_refs);
-    combo.update_property(&[gtk::accessible::Property::Label("选择设备脚本")]);
-    box_.append(&combo);
-    let active = snapshot
-        .runs
-        .iter()
-        .find(|run| run.serial == device.serial && run.running);
-    let stopping = active.is_some();
-    let last_error = snapshot
-        .runs
-        .iter()
-        .find(|run| run.serial == device.serial && !run.running)
-        .and_then(|run| run.error.as_deref());
-    let status_text = active
-        .and_then(|run| run.name.as_deref())
-        .map(|name| {
-            if active.is_some_and(|run| run.stalled) {
-                format!("疑似卡顿 · {name}")
-            } else {
-                format!("运行中 · {name}")
-            }
-        })
-        .or_else(|| last_error.map(|error| format!("已停止：{}", compact_label(error, 96))))
-        .unwrap_or_else(|| {
-            if device.state == "device" {
-                "已停止".into()
-            } else {
-                "设备离线".into()
-            }
-        });
-    let status = Label::new(Some(&status_text));
-    status.set_wrap(true);
-    status.set_max_width_chars(20);
-    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    status.set_lines(2);
-    box_.append(&status);
-    let button = Button::with_label(if stopping {
-        "停止脚本"
-    } else {
-        "运行脚本"
-    });
-    button.update_property(&[gtk::accessible::Property::Label(if stopping {
-        "停止当前设备脚本"
-    } else {
-        "运行所选设备脚本"
-    })]);
-    button.set_sensitive(stopping || (device.state == "device" && !snapshot.scripts.is_empty()));
-    let has_session = snapshot.sessions.contains(&device.serial);
-    let action_serial = device_serial.clone();
-    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
-    let action_cancellation = cancellation.clone();
-    button.connect_clicked({
-        let status = status.clone();
-        let rx = rx.clone();
-        let scripts = scripts.clone();
-        move |button| {
-            button.set_sensitive(false);
-            status.set_text("处理中…");
-            let client = client.clone();
-            let serial = action_serial.clone();
-            let selected = scripts.get(combo.selected() as usize).cloned();
-            let tx = tx.clone();
-            let cancellation = action_cancellation.clone();
-            handle.spawn(async move {
-                let Some(result) = until_shutdown(
-                    async {
-                        if stopping {
-                            client.stop_script(&serial).await?;
-                            Ok("已停止".into())
-                        } else if let Some(script) = selected {
-                            if !has_session {
-                                client.start_session(&serial).await?;
-                            }
-                            client.run_script(&serial, &script).await?;
-                            Ok(format!("运行中 · {script}"))
-                        } else {
-                            anyhow::bail!("未选择脚本")
-                        }
-                    },
-                    cancellation,
-                )
-                .await
-                else {
-                    return;
-                };
-                let result = result.map_err(|e: anyhow::Error| e.to_string());
-                let _ = tx.try_send(result);
-            });
-            let status = status.clone();
-            let weak_status = status.downgrade();
-            let weak_button = button.downgrade();
-            let rx = rx.clone();
-            glib::MainContext::default().spawn_local(async move {
-                if let Ok(result) = rx.recv().await {
-                    let (Some(status), Some(button)) =
-                        (weak_status.upgrade(), weak_button.upgrade())
-                    else {
-                        return;
-                    };
-                    match result {
-                        Ok(message) => status.set_text(&message),
-                        Err(error) => status.set_text(&format!("失败：{error}")),
-                    }
-                    button.set_sensitive(true);
-                }
-            });
-        }
-    });
-    box_.append(&button);
-    let profiles = GtkBox::new(Orientation::Vertical, 5);
-    let script_profile = profile_combo(
-        "脚本",
-        snapshot
-            .metrics
-            .get(&device_serial)
-            .map(|m| m.profile.as_str())
-            .unwrap_or("auto"),
-    );
-    let preview_profile = profile_combo(
-        "预览",
-        snapshot
-            .metrics
-            .get(&device_serial)
-            .map(|m| m.preview_profile.as_str())
-            .unwrap_or("eco"),
-    );
-    script_profile.set_sensitive(has_session);
-    preview_profile.set_sensitive(has_session);
-    profiles.append(&script_profile);
-    profiles.append(&preview_profile);
-    box_.append(&profiles);
-    script_profile.connect_selected_notify({
-        let client = profile_client.clone();
-        let handle = profile_handle.clone();
-        let serial = device_serial.clone();
-        let cancellation = cancellation.clone();
-        move |combo| {
-            let value = profile_id(combo.selected()).to_string();
-            let client = client.clone();
-            let serial = serial.clone();
-            let cancellation = cancellation.clone();
-            handle.spawn(async move {
-                if let Some(Err(error)) =
-                    until_shutdown(client.set_script_profile(&serial, &value), cancellation).await
-                {
-                    tracing::warn!(%error,%serial,"failed to set script profile");
-                }
-            });
-        }
-    });
-    preview_profile.connect_selected_notify({
-        let client = profile_client;
-        let handle = profile_handle;
-        let serial = device_serial;
-        let cancellation = cancellation;
-        move |combo| {
-            let value = profile_id(combo.selected()).to_string();
-            let client = client.clone();
-            let serial = serial.clone();
-            let cancellation = cancellation.clone();
-            handle.spawn(async move {
-                if let Some(Err(error)) =
-                    until_shutdown(client.set_preview_profile(&serial, &value), cancellation).await
-                {
-                    tracing::warn!(%error,%serial,"failed to set preview profile");
-                }
-            });
-        }
-    });
-    box_
-}
-
 fn compact_label(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -1017,33 +807,6 @@ fn compact_label(value: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
-    }
-}
-
-fn profile_combo(prefix: &str, active: &str) -> DropDown {
-    let labels = [
-        format!("{prefix}：自动"),
-        format!("{prefix}：节能"),
-        format!("{prefix}：均衡"),
-        format!("{prefix}：实时"),
-    ];
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let combo = DropDown::from_strings(&refs);
-    combo.update_property(&[gtk::accessible::Property::Label(prefix)]);
-    combo.set_selected(match active {
-        "eco" => 1,
-        "balanced" => 2,
-        "realtime" => 3,
-        _ => 0,
-    });
-    combo
-}
-fn profile_id(selected: u32) -> &'static str {
-    match selected {
-        1 => "eco",
-        2 => "balanced",
-        3 => "realtime",
-        _ => "auto",
     }
 }
 
@@ -1087,11 +850,7 @@ fn shell(config: &CardConfig, page: &ScrcpyForgeConfig) -> CardShell {
     card.append(&body_view);
     CardShell { root: card, body }
 }
-fn clear(box_: &GtkBox) {
-    while let Some(child) = box_.first_child() {
-        box_.remove(&child)
-    }
-}
+
 fn default_cards() -> Vec<CardConfig> {
     vec![
         card("backend", "外部服务", 10),

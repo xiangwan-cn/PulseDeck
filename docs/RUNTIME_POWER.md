@@ -291,12 +291,12 @@ ScrcpyForge defines its preview mapping locally rather than exposing a
 plugin-specific enum in core:
 
 - `Full`: configured preview and health intervals;
-- `Reduced`: slower preview and health intervals;
+- `Reduced`: slower preview and health intervals; realtime streams become sparse snapshots;
 - `Minimal`: metadata only, without preview-frame requests;
 - `Suspended`, or idle quiet hours: no preview or health polling.
 
 Its loops race timers against runtime and widget visibility notifications so
-transitions take effect immediately. Existing ETag/content-hash reuse remains.
+transitions cancel in-flight work. Metadata uses the aggregated state validator; visible previews update independently, and unchanged frames skip image decoding. Page rebuilds do not own the daemon lifecycle.
 
 ## Strict schema v4 and migration
 

@@ -18,7 +18,7 @@ impl CardPlugin for Plugin {
         context: &PluginContext,
         card: &crate::core::config::CardConfig,
         options: &toml::Value,
-    ) -> Result<gtk::Widget, AppError> {
+    ) -> Result<crate::plugins::BuiltCard, AppError> {
         use gtk::prelude::Cast;
         let config: config::PetConfig = options
             .clone()
@@ -32,6 +32,7 @@ impl CardPlugin for Plugin {
             context.handle.clone(),
             context.cancellation.clone(),
         )?
-        .upcast())
+        .upcast::<gtk::Widget>()
+        .into())
     }
 }

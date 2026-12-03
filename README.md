@@ -142,6 +142,7 @@ To include PetCard, or both optional integrations:
 ```sh
 cargo build --release --features pet-card
 cargo build --release --features scrcpy-forge,pet-card
+cargo build --release --features scrcpy-forge,pet-card,codex-quota
 ```
 
 For opt-in internal wakeup/I/O counters used during power profiling:
@@ -191,6 +192,12 @@ The top-level sections are:
 - `[[pages]]`: ordered navigation pages.
 - `[[cards]]`: rendered values supplied by a configurable source.
 - `[[actions]]`: explicit user-triggered commands with optional confirmation.
+
+The optional `codex-quota` feature supplies a native multi-account Codex quota
+card and account dialog. It owns OAuth renewal, requests, caching and account
+management within `src/plugins/codex_quota/`; no external scripts or core action
+extensions are needed. See the [plugin documentation](src/plugins/codex_quota/README.md)
+and [example configuration](src/plugins/codex_quota/config.example.toml).
 
 A module starts with the same schema version and may have a descriptive name:
 
@@ -283,10 +290,24 @@ ADB or scrcpy processes. Service programs, URLs, and scripts remain configurable
 Its preview and health loops map the generic work level locally:
 
 - `Full` uses the configured preview interval.
-- `Reduced` slows preview and health checks.
+- `Reduced` slows preview and health checks and replaces realtime streams with sparse snapshots.
 - `Minimal` keeps lightweight device/script metadata but omits preview frames.
 - `Suspended` and hidden pages stop preview work instead of polling.
-- Unchanged frames continue to reuse an ETag/content-hash cache.
+- ETag/content-hash cache hits skip decoding. Visible cards use bounded thumbnails and independent preview workers.
+
+With the service running, the existing **Connect wireless device** button opens
+a dialog for automatic discovery or manual pairing-address entry and a six-digit
+pairing code. Already paired devices can use the manual connection section with
+the connection address from Android's wireless debugging home screen. Pairing and
+connection ports differ; pairing codes are never saved to configuration.
+Preview cards separate mode (off, five seconds, realtime) from performance profile.
+Realtime mode consumes a bounded latest-frame WebSocket stream and disconnects
+when hidden, scrolled out, or suspended. Device identity is supplied by SF; changing
+connection aliases does not create another device card. Service ownership survives
+page rebuilds. Remote API URLs require HTTPS and a bearer token supplied through
+`auth_token_env` (default `SCRCPYFORGE_AUTH_TOKEN`); their lifecycle is managed remotely.
+Script selections persist across status updates; actions
+use current run state, with visible errors and rollback for failed profile changes.
 
 ScrcpyForge (SF) is a multi-device Android automation project built around ADB
 and scrcpy, with device control, previews, and script automation. See the

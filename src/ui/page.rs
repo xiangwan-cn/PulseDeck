@@ -37,6 +37,7 @@ pub struct Page {
 
 struct PluginCardEntry {
     widget: gtk::Widget,
+    _controller: Option<std::rc::Rc<dyn std::any::Any>>,
     normal_width: Option<i32>,
     minimum_height: i32,
     normal_height: i32,
@@ -237,10 +238,11 @@ impl Page {
     pub fn add_plugin_card(
         &mut self,
         card_id: &str,
-        widget: &gtk::Widget,
+        built: crate::plugins::BuiltCard,
         display: Option<&DisplayConfig>,
         request: CardPresentationHandle,
     ) {
+        let widget = &built.widget;
         let width = display
             .and_then(|value| value.card_width)
             .or(self.card_layout.width);
@@ -271,6 +273,7 @@ impl Page {
             card_id.to_string(),
             PluginCardEntry {
                 widget: widget.clone(),
+                _controller: built.controller,
                 normal_width: width,
                 minimum_height,
                 normal_height: height,

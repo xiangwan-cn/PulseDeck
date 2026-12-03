@@ -1,0 +1,28 @@
+schema_version = 4
+name = "Codex quota"
+
+[[cards]]
+id = "codex-weekly"
+title = "Codex 周限"
+page = "monitor"
+order = 65
+kind = "codex-quota"
+renderer = "progress"
+refresh = "1m" # Generic metadata; the plugin owns adaptive request scheduling.
+enabled = true
+
+[cards.plugin]
+# Optional: leave these out to use XDG paths and CODEX_HOME.
+# accounts_file = "~/.config/pulsedeck/codex-accounts.json"
+# credentials_dir = "~/.local/state/pulsedeck/codex-accounts"
+# cache_file = "~/.local/state/pulsedeck/codex-quota/cache.json"
+# codex_home = "~/.codex"
+# codex_binary = "codex" # Device-code login and owner-managed system renewal.
+# credential_store = "keyring" # Opt in; requires libsecret secret-tool and an unlocked Secret Service.
+# proxy = "http://proxy.example:8080"
+timeout_seconds = 15
+max_parallel = 4
+details_ttl_seconds = 300
+
+# Only allow reset-card consumption below this weekly remaining percentage.
+reset_below_percent = 5.0

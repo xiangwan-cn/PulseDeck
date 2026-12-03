@@ -2809,6 +2809,8 @@ impl Drop for MonitorWindow {
         self.action_completion_tx.close();
         self.scheduler_wake.close();
         self.cancellation.cancel();
+        #[cfg(feature = "scrcpy-forge")]
+        crate::plugins::scrcpy_forge::shutdown_owned_daemons();
         self.shutdown.store(true, Ordering::Release);
         self.runtime.shutdown();
 
@@ -3032,7 +3034,7 @@ impl PageBuildContext {
                     Ok(Some(widget)) => {
                         page.add_plugin_card(
                             &card_cfg.id,
-                            &widget,
+                            widget,
                             card_cfg.display.as_ref(),
                             presentation,
                         );
@@ -4089,11 +4091,11 @@ fn setting_dropdown_row(
 }
 
 fn update_idle_clock(time: &gtk::Label, status: &gtk::Label) {
-    let now = chrono::Local::now();
-    time.set_text(&now.format("%H:%M").to_string());
+    let now = crate::core::time::local_now();
+    time.set_text(&now.format("%H:%M").map(|v|v.to_string()).unwrap_or_else(|_|"--:--".into()));
     // Discrete five-minute shifts distribute static AMOLED pixels without a
     // continuously running animation.
-    let slot = ((now.timestamp() / 300).rem_euclid(5)) as i32;
+    let slot = ((now.to_unix() / 300).rem_euclid(5)) as i32;
     let horizontal = [0, 8, -8, 4, -4][slot as usize];
     let vertical = [0, -6, 6, 3, -3][slot as usize];
     time.set_margin_start(horizontal.max(0));

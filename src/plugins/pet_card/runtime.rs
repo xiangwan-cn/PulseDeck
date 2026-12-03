@@ -960,7 +960,7 @@ fn preflight_dimensions(path: &Path) -> Result<Option<(u64, u64)>, String> {
         let required = 6_usize.saturating_add(count.saturating_mul(16));
         if header.len() >= required && count > 0 {
             let mut dimensions: Option<(u64, u64)> = None;
-            for entry in header[6..required].chunks_exact(16) {
+            for entry in header[6..required].as_chunks::<16>().0 {
                 let width = if entry[0] == 0 { 256 } else { entry[0] as u64 };
                 let height = if entry[1] == 0 { 256 } else { entry[1] as u64 };
                 dimensions = Some(match dimensions {

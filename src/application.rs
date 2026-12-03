@@ -103,6 +103,21 @@ pub fn build_app(app: &adw::Application) {
                 tracing::warn!(%error, "failed to create PetCard config module");
             }
         }
+        #[cfg(feature = "codex-quota")]
+        if !generated_module_disabled("85-codex-quota.toml")
+            && !cfg
+                .config()
+                .cards
+                .iter()
+                .any(|card| card.id == "codex-weekly")
+        {
+            let fragment = ConfigFragment::with_cards(vec![
+                crate::plugins::codex_quota::config::default_card(),
+            ]);
+            if let Err(error) = cfg.ensure_module("85-codex-quota.toml", fragment) {
+                tracing::warn!(%error, "failed to create Codex quota config module");
+            }
+        }
         #[cfg(feature = "scrcpy-forge")]
         if !generated_module_disabled("90-scrcpy-forge.toml")
             && !cfg

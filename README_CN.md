@@ -112,6 +112,7 @@ cargo build --release --features scrcpy-forge
 ```sh
 cargo build --release --features pet-card
 cargo build --release --features scrcpy-forge,pet-card
+cargo build --release --features scrcpy-forge,pet-card,codex-quota
 ```
 
 需要在实际功耗测试中查看应用内部唤醒与 I/O 计数时，可单独启用：
@@ -154,6 +155,14 @@ PetCard 的构建、hook、动画、尺寸、功耗和提示音行为见
 - `[[pages]]`：按顺序排列的导航页面。
 - `[[cards]]`：由可配置数据源提供内容的卡片。
 - `[[actions]]`：用户主动触发的命令，可要求二次确认。
+
+可选 `codex-quota` feature 提供原生 Codex 多账号周限卡片和账号弹窗。
+账号、请求、提前续期、缓存及弹窗均位于 `src/plugins/codex_quota/`，
+复用现有插件接口，不依赖外置脚本，也不扩展核心动作协议。
+默认构建不包含此功能；编译时添加 `--features codex-quota`，可与其他 feature 组合。
+启用后可添加、切换、重命名、移除及重新授权账号；现有账号映射会继续使用。
+个人路径、代理及账号只存于用户配置与状态目录。
+详见[插件说明](src/plugins/codex_quota/README.md)和[配置示例](src/plugins/codex_quota/config.example.toml)。
 
 模块同样以 schema 版本开头，并可提供便于识别的名称：
 
@@ -232,10 +241,17 @@ PulseDeck 会自动创建 `config.d/90-scrcpy-forge.toml`；未编译该 feature
 程序、URL 和脚本均可配置。预览与健康检查在插件内映射通用工作级别：
 
 - `Full` 使用配置的预览间隔。
-- `Reduced` 降低预览与健康检查频率。
+- `Reduced` 降低预览与健康检查频率，实时模式改为稀疏快照。
 - `Minimal` 保留轻量设备与脚本元数据，但不请求预览帧。
 - `Suspended` 或页面隐藏时停止预览工作，不继续轮询。
-- 未变化的画面继续通过 ETag／内容哈希缓存复用。
+- 未变化的画面通过 ETag／内容哈希复用且跳过解码；仅对可见卡片请求有界缩略图。
+
+服务开启后，点击现有的「连接无线设备」按钮，在弹窗内自动搜索或手动填写手机配对
+页面的地址，输入六位配对码后配对并连接。已配对设备也可展开「手动连接」，填写
+无线调试首页的连接地址；连接端口与配对端口不同。配对码不会写入配置。
+设备预览卡将「预览模式」（关闭／五秒／实时）与「预览档位」分开；实时模式通过
+WebSocket 接收最新帧，隐藏、滚动出可见区域或挂起时断开连接。SF 提供统一设备身份，页面重建不再停止后端。远程 API 必须使用 HTTPS，并由 `auth_token_env`（默认 `SCRCPYFORGE_AUTH_TOKEN`）指定凭据环境变量；远程服务由其主机管理。脚本卡保留所选脚本，运行／停止
+按钮依据当前设备状态执行，切换失败时会回退选择并显示错误。
 
 ScrcpyForge（简称 SF）是基于 ADB 与 scrcpy 的多设备 Android 自动化项目，提供设备
 控制、画面预览与脚本自动化能力。项目介绍与使用说明见
