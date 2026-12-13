@@ -163,7 +163,7 @@ order = 60
 renderer = "value"
 refresh = "15s"
 icon = "battery-symbolic"
-description = "瞬时与平均功耗 · 预估剩余时长"
+description = "电池充放电 · 外接供电"
 
 source = { builtin = "power" }
 

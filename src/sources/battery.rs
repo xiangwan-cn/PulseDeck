@@ -11,6 +11,12 @@ pub enum BatteryStatus {
     Unknown,
 }
 
+pub enum ExternalPower {
+    Input(f64),
+    Apu(f64),
+    Unmetered,
+}
+
 impl BatteryStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -102,6 +108,28 @@ impl BatterySource {
             .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
     }
 
+    /// Only probed by the power card while the battery is idle.
+    pub fn external_power(&self, hwmon_root: &Path) -> Option<ExternalPower> {
+        let mut online = false;
+        for entry in fs::read_dir(&self.root).ok()?.flatten() {
+            let path = entry.path();
+            if !is_online_external(&path)
+                || fs::read_to_string(path.join("scope")).is_ok_and(|s| s.trim() == "Device")
+            {
+                continue;
+            }
+            online = true;
+            if let Some(watts) = read_power_w(&path).filter(|w| *w > 0.0 && *w <= 500.0) {
+                return Some(ExternalPower::Input(watts));
+            }
+        }
+        online.then(|| {
+            read_apu_power_w(hwmon_root)
+                .map(ExternalPower::Apu)
+                .unwrap_or(ExternalPower::Unmetered)
+        })
+    }
+
     fn do_read(&mut self) -> Result<BatterySnapshot, anyhow::Error> {
         let path = self
             .ensure_battery()
@@ -175,6 +203,35 @@ fn is_usable_battery(path: &Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     }
+}
+
+pub fn is_online_external(path: &Path) -> bool {
+    fs::read_to_string(path.join("type")).is_ok_and(|kind| {
+        matches!(
+            kind.trim(),
+            "Mains" | "USB" | "USB_C" | "USB_PD" | "Wireless"
+        )
+    }) && read_attr_u64(path, "online") == Some(1)
+}
+
+fn read_apu_power_w(root: &Path) -> Option<f64> {
+    fs::read_dir(root).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        // AMDGPU exposes the VDDNB channel only on APUs. A discrete GPU
+        // also has power1_* and must not be presented as package power.
+        if fs::read_to_string(path.join("name")).ok()?.trim() != "amdgpu"
+            || fs::read_to_string(path.join("in1_label")).ok()?.trim() != "vddnb"
+        {
+            return None;
+        }
+        ["power1_average", "power1_input"]
+            .into_iter()
+            .find_map(|name| {
+                read_attr_u64(&path, name)
+                    .filter(|uw| (1..=500_000_000).contains(uw))
+                    .map(|uw| uw as f64 / 1_000_000.0)
+            })
+    })
 }
 
 fn read_attr_u64(path: &Path, name: &str) -> Option<u64> {

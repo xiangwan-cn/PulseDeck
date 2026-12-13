@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gio::prelude::*;
 
-use crate::sources::battery::{select_battery, BatterySource};
+use crate::sources::battery::{is_online_external, select_battery, BatterySource};
 use crate::sources::thermal;
 
 use super::runtime::{Activity, PowerVerdict, RuntimeHandle, ThermalVerdict, Visibility};
@@ -216,13 +216,7 @@ fn read_power_source(root: &Path) -> PowerVerdict {
         return PowerVerdict::Unknown;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = read(&path.join("type")).unwrap_or_default();
-        if matches!(
-            kind.as_str(),
-            "Mains" | "USB" | "USB_C" | "USB_PD" | "Wireless"
-        ) && read(&path.join("online")).as_deref() == Some("1")
-        {
+        if is_online_external(&entry.path()) {
             return PowerVerdict::External;
         }
     }

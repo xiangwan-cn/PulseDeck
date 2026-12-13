@@ -87,7 +87,7 @@
       }
     },
     {"id":"uptime","title":"运行时间","page":"monitor","order":50,"refresh":"1m","icon":"hourglass-symbolic","description":"系统已运行时长","source":{"builtin":"uptime"}},
-    {"id":"power","title":"实时功耗","page":"monitor","order":60,"refresh":"15s","icon":"battery-symbolic","description":"瞬时与平均功耗 · 预估剩余时长","source":{"builtin":"power"}},
+    {"id":"power","title":"实时功耗","page":"monitor","order":60,"refresh":"15s","icon":"battery-symbolic","description":"电池充放电 · 外接供电","source":{"builtin":"power"}},
     {"id":"network-status","title":"网络状态","page":"monitor","order":70,"renderer":"status","refresh":"15s","icon":"network-wireless-signal-excellent-symbolic","description":"连接状态与 IP 地址","source":{"builtin":"network"}},
     {"id":"scheduled-command-example","title":"定时命令示例","page":"monitor","order":80,"renderer":"text","refresh":"1h","cache_ttl":"1d","schedule":"daily@08:00,20:00","enabled":false,"icon":"alarm-symbolic","description":"每天在配置时间点运行一次","source":{"command":{"run":["date","+%F %T"],"timeout":"5s"}}}
   ],

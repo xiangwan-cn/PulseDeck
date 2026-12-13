@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crate::model::card_model::CardValue;
 use crate::model::metric_result::{MetricResult, MetricState};
-use crate::sources::battery::{BatterySnapshot, BatteryStatus};
+use crate::sources::battery::{BatterySnapshot, BatteryStatus, ExternalPower};
 
 use super::traits::MetricContext;
 
@@ -44,50 +44,35 @@ impl PowerMetric {
         };
 
         let now_secs = self.anchor.elapsed().as_secs_f64();
-        let status = snapshot.status;
-
-        let Some(power) = snapshot.power_now else {
-            self.samples.clear();
-            self.prev_status = Some(status);
-            self.last_anchor_secs = now_secs;
-            return MetricResult::unavailable("电池功率数据不可用");
+        // Firmware can briefly report Charging at zero current while on AC.
+        // Keep that sample out of the battery charging average.
+        let status = match (snapshot.status, snapshot.power_now) {
+            (BatteryStatus::Charging, Some(0.0)) => BatteryStatus::NotCharging,
+            (status, _) => status,
         };
 
-        if !power.is_finite() || power.abs() > 500.0 {
-            return existing_average_result(&self.samples, status);
+        if self.prev_status != Some(status) || now_secs - self.last_anchor_secs > SUSPEND_GAP_SECS {
+            self.samples.clear();
         }
+        self.prev_status = Some(status);
+        self.last_anchor_secs = now_secs;
 
         let is_discharging = match status {
             BatteryStatus::Charging => false,
             BatteryStatus::Discharging => true,
             BatteryStatus::Full | BatteryStatus::NotCharging | BatteryStatus::Unknown => {
-                self.samples.clear();
-                self.prev_status = Some(status);
-                self.last_anchor_secs = now_secs;
-                return MetricResult {
-                    value: CardValue::Number {
-                        value: 0.0,
-                        unit: Some("W".to_string()),
-                        decimals: 1,
-                    },
-                    subtitle: Some(status.as_str().to_string()),
-                    tooltip: Some(status.as_str().to_string()),
-                    state: MetricState::Normal,
-                    cached: false,
-                    metadata: None,
-                };
+                let external = ctx.battery.lock().unwrap().external_power(&ctx.hwmon_root);
+                return idle_power_result(status, external);
             }
         };
 
-        if let Some(ps) = self.prev_status {
-            if ps != status {
-                self.samples.clear();
-            }
-        }
-
-        let elapsed = now_secs - self.last_anchor_secs;
-        if self.last_anchor_secs > 0.0 && elapsed > SUSPEND_GAP_SECS {
+        let Some(power) = snapshot.power_now else {
             self.samples.clear();
+            return MetricResult::unavailable("电池功率数据不可用");
+        };
+
+        if !power.is_finite() || power.abs() > 500.0 {
+            return existing_average_result(&self.samples, status);
         }
 
         self.samples.push_back(PowerSample {
@@ -113,9 +98,6 @@ impl PowerMetric {
                 break;
             }
         }
-
-        self.prev_status = Some(status);
-        self.last_anchor_secs = now_secs;
 
         if self.samples.len() < 2 {
             return MetricResult {
@@ -181,6 +163,42 @@ impl PowerMetric {
     }
 }
 
+fn idle_power_result(status: BatteryStatus, external: Option<ExternalPower>) -> MetricResult {
+    let (value, subtitle, detail) = match external {
+        Some(ExternalPower::Input(watts)) => {
+            (watts, "外接供电 · 输入功率", "电源接口测得的输入功率")
+        }
+        Some(ExternalPower::Apu(watts)) => (
+            watts,
+            "外接供电 · APU 功耗",
+            "CPU、核显等芯片功耗，不含屏幕等整机其他负载",
+        ),
+        Some(ExternalPower::Unmetered) | None => {
+            let source = if external.is_some() {
+                "外接供电 · "
+            } else {
+                ""
+            };
+            return MetricResult {
+                subtitle: Some(format!("{source}{}", status.as_str())),
+                ..MetricResult::unavailable("未检测到可用的功率读数")
+            };
+        }
+    };
+    MetricResult {
+        value: CardValue::Number {
+            value,
+            unit: Some("W".into()),
+            decimals: 1,
+        },
+        subtitle: Some(subtitle.into()),
+        tooltip: Some(format!("电池{} · {detail}", status.as_str())),
+        state: MetricState::Normal,
+        cached: false,
+        metadata: None,
+    }
+}
+
 fn existing_average_result(samples: &VecDeque<PowerSample>, status: BatteryStatus) -> MetricResult {
     if samples.len() >= 2 {
         let avg = trapezoidal_average(samples);
@@ -199,7 +217,7 @@ fn existing_average_result(samples: &VecDeque<PowerSample>, status: BatteryStatu
     } else {
         MetricResult {
             value: CardValue::Text(status.as_str().to_string()),
-            subtitle: Some("0.0 W".to_string()),
+            subtitle: None,
             tooltip: Some("无功率数据".into()),
             state: MetricState::Unavailable,
             cached: false,
@@ -322,4 +340,84 @@ fn estimate_time_to_full(snapshot: &BatterySnapshot, avg_power: f64) -> String {
     }
 
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn external_power_uses_measured_input_then_apu_only_while_online() {
+        let root = std::env::temp_dir().join(format!("pulsedeck-power-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let supplies = root.join("power_supply");
+        let bat = supplies.join("BAT0");
+        let ac = supplies.join("AC");
+        let gpu = root.join("hwmon/hwmon5");
+        for dir in [&bat, &ac, &gpu] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(bat.join("type"), "Battery").unwrap();
+        fs::write(ac.join("type"), "USB_PD").unwrap();
+        fs::write(ac.join("online"), "1").unwrap();
+        fs::write(ac.join("power_max"), "65000000").unwrap();
+        fs::write(gpu.join("name"), "amdgpu\n").unwrap();
+        fs::write(gpu.join("power1_input"), "10250000").unwrap();
+        let ctx = MetricContext::new(
+            Default::default(),
+            reqwest::Client::new(),
+            supplies,
+            root.join("proc"),
+            root.join("thermal"),
+        );
+        let mut metric = PowerMetric::new(None);
+        let mut collect = |status: &str| {
+            fs::write(bat.join("status"), status).unwrap();
+            ctx.battery.lock().unwrap().invalidate();
+            metric.collect(&ctx)
+        };
+        let watts = |result: &MetricResult| match &result.value {
+            CardValue::Number { value, unit, .. } if unit.as_deref() == Some("W") => *value,
+            other => panic!("expected watts, got {other:?}"),
+        };
+
+        // Neither a discrete GPU nor an adapter's rated power is an input reading.
+        assert_eq!(collect("Not charging").state, MetricState::Unavailable);
+        fs::write(gpu.join("in1_label"), "vddnb\n").unwrap();
+        assert_eq!(watts(&collect("Full")), 10.25);
+        fs::write(gpu.join("power1_average"), "9375000").unwrap();
+        fs::write(bat.join("power_now"), "0").unwrap();
+        let apu = collect("Not charging");
+        assert_eq!(watts(&apu), 9.375);
+        assert!(apu.subtitle.unwrap().contains("APU"));
+
+        fs::write(ac.join("voltage_now"), "20000000").unwrap();
+        fs::write(ac.join("current_now"), "1250000").unwrap();
+        assert_eq!(watts(&collect("Full")), 25.0);
+        fs::write(ac.join("power_now"), "23100000").unwrap();
+        let input = collect("Not charging");
+        assert_eq!(watts(&input), 23.1);
+        assert!(input.subtitle.unwrap().contains("输入功率"));
+
+        fs::write(bat.join("power_now"), "8100000").unwrap();
+        assert_eq!(watts(&collect("Charging")), 8.1);
+        fs::write(bat.join("power_now"), "0").unwrap();
+        assert_eq!(watts(&collect("Charging")), 23.1);
+        fs::write(bat.join("power_now"), "7200000").unwrap();
+        assert_eq!(watts(&collect("Charging")), 7.2);
+        fs::write(ac.join("online"), "0").unwrap();
+        assert_eq!(collect("Not charging").state, MetricState::Unavailable);
+        fs::write(bat.join("power_now"), "-15500000").unwrap();
+        assert_eq!(watts(&collect("Discharging")), 15.5);
+        assert_eq!(collect("Discharging").state, MetricState::Normal);
+        fs::write(ac.join("online"), "1").unwrap();
+        assert_eq!(watts(&collect("Full")), 23.1);
+        fs::write(ac.join("online"), "0").unwrap();
+        fs::write(bat.join("power_now"), "-11900000").unwrap();
+        let discharge = collect("Discharging");
+        assert_eq!(discharge.state, MetricState::Loading);
+        assert_eq!(watts(&discharge), 11.9);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
