@@ -605,7 +605,7 @@ subtitle/tooltip 变化会按等价语义决定是否重绘。电池 sysfs 中�
 `cargo build --release --features scrcpy-forge` 启用，独立配置模块见
 `src/plugins/scrcpy_forge/config.example.toml`。页面不可见或工作级别为 `Suspended` 时
 停止预览和健康请求，重新进入后自动恢复；`Reduced` 降低频率，`Minimal` 仅更新设备
-元数据而不下载预览 PNG。服务端支持 ETag 时未变化图片不传输，客户端内容哈希未变化时跳过解码和纹理重建。实时预览在 Reduced 档转为低频快照，滚动出可见范围时释放预览资源。后端使用物理设备身份合并多个 ADB 连接。远程 API 需 HTTPS 和环境变量提供的认证令牌。每台设备拥有对应的预览卡和脚本卡。温热只显示诊断；
+元数据而不下载预览 PNG。服务端支持 ETag 时未变化图片不传输，客户端内容哈希未变化时跳过解码和纹理重建。实时预览在 Reduced 档转为低频快照，滚动出可见范围时释放预览资源。后端使用物理设备身份合并多个 ADB 连接。远程 API 需 HTTPS 和环境变量提供的认证令牌。每台已确认可用的设备拥有对应的预览卡和脚本卡；其他 ADB 连接仅在主卡中汇总提示。温热只显示诊断；
 `hot`／`throttled` 状态才会降低通用工作级别，PetCard 动画冻结在当前帧并移除定时器。
 
 ## 可选 PetCard

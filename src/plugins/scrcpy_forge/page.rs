@@ -62,6 +62,7 @@ struct BuildContext {
     wake: async_channel::Sender<()>,
     controls: controls::Context,
     views: Views,
+    inventory_summary: Label,
     streams: Rc<RefCell<live::Streams>>,
     events: Rc<RefCell<events::Feed>>,
     preview_cancel: Rc<RefCell<Option<CancellationToken>>>,
@@ -102,6 +103,11 @@ pub fn build(
     notice.set_margin_end(8);
     notice.add_css_class("settings-desc");
     notice.set_visible(false);
+    let inventory_summary = Label::new(Some("设备：待同步"));
+    inventory_summary.set_halign(Align::Start);
+    inventory_summary.set_wrap(true);
+    inventory_summary.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    inventory_summary.add_css_class("dim-label");
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.append(&notice);
     root.append(&flow);
@@ -130,6 +136,7 @@ pub fn build(
         wake: refresh_tx.clone(),
         controls,
         views: Default::default(),
+        inventory_summary,
         streams: Default::default(),
         events: Default::default(),
         preview_cancel: Default::default(),
@@ -153,6 +160,7 @@ pub fn build(
                 row.append(&view.toggle);
                 shell.body.append(&row);
                 shell.body.append(&view.web);
+                shell.body.append(&context.inventory_summary);
                 shell.body.append(&view.connect);
                 super::pairing::attach(
                     &view.connect,
@@ -325,6 +333,7 @@ fn make_unavailable(context: &BuildContext) {
     for pair in context.views.borrow().values() {
         pair.unavailable();
     }
+    context.inventory_summary.set_text("设备：待同步");
     cancel_preview(&context.preview_cancel);
     context.streams.borrow_mut().stop();
 }
@@ -369,7 +378,7 @@ fn start_refresh_loop(
                 continue;
             };
             if previous_mode!=Some(mode){cancel_preview(&context.preview_cancel);last_preview=None;last_targets.clear();previous_mode=Some(mode);}
-            let any_data=devices_cfg.is_some()||scripts_cfg.is_some();
+            let any_data=devices_cfg.is_some()||scripts_cfg.is_some()||context.inventory_summary.parent().is_some();
             if !any_data {context.events.borrow_mut().stop();tokio::select!{_=context.token.cancelled()=>break,event=rx.recv()=>if event.is_err(){break;}}continue;}
             context.events.borrow_mut().sync(true,&context.controls);
             let revision=context.client.revision();let client=context.client.clone();let mut task=context.handle.spawn(async move{client.snapshot().await});
@@ -387,6 +396,8 @@ fn start_refresh_loop(
                 Ok(Ok(snapshot))=>{
                     failures=0;crate::core::error_limiter::recovered("scrcpy-forge:snapshot");context.controls.available.set(true);
                     set_notice(&notice,if snapshot.partial(){"部分服务数据暂不可用，相关操作已暂停"}else{""});
+                    let summary=snapshot.excluded_transports.summary(snapshot.devices.len());
+                    if context.inventory_summary.text().as_str()!=summary.as_str() { context.inventory_summary.set_text(&summary); }
                     let Some(flow_widget)=flow.upgrade()else{break;};let Some(scroll_widget)=scroll.upgrade()else{break;};
                     let changed=render_snapshot(&flow_widget,&context,&snapshot,devices_cfg.as_ref(),scripts_cfg.as_ref(),&cfg);
                     if changed{let wake_tx=context.wake.clone();glib::timeout_add_local_once(Duration::from_millis(60),move||wake(&wake_tx));}

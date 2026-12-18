@@ -24,6 +24,36 @@ pub struct Device {
     pub state: String,
     pub model: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ExcludedTransports {
+    pub offline: usize,
+    pub unauthorized: usize,
+    pub unsupported: usize,
+    pub checking: usize,
+    pub unknown: usize,
+}
+impl ExcludedTransports {
+    pub fn summary(self, available: usize) -> String {
+        let mut text = format!("可用设备：{available} 台");
+        let other = [
+            ("待授权", self.unauthorized),
+            ("离线", self.offline),
+            ("不支持", self.unsupported),
+            ("检查中", self.checking),
+            ("状态未知", self.unknown),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count != 0)
+        .map(|(label, count)| format!("{label} {count}"))
+        .collect::<Vec<_>>();
+        if !other.is_empty() {
+            text.push_str("\n其他 ADB 连接：");
+            text.push_str(&other.join(" · "));
+        }
+        text
+    }
+}
 impl Device {
     pub fn key(&self) -> &str {
         &self.device_id
@@ -170,6 +200,7 @@ impl SessionState {
 #[derive(Deserialize)]
 struct StateResponse {
     devices: Vec<Device>,
+    excluded_transports: ExcludedTransports,
     scripts: Vec<String>,
     runs: Vec<ScriptRun>,
     sessions: Vec<SessionState>,
@@ -183,6 +214,7 @@ struct PairResponse {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub devices: Vec<Device>,
+    pub excluded_transports: ExcludedTransports,
     pub scripts: Vec<String>,
     pub runs: Vec<ScriptRun>,
     pub session_states: HashMap<String, SessionState>,
@@ -570,6 +602,7 @@ impl Client {
             let state: StateResponse = json_limited(response, "state", MAX_METADATA_BYTES).await?;
             let mut result = Snapshot {
                 devices: state.devices,
+                excluded_transports: state.excluded_transports,
                 scripts: state.scripts,
                 runs: state.runs,
                 session_states: state
@@ -848,6 +881,9 @@ fn normalize_snapshot(snapshot: &mut Snapshot) -> anyhow::Result<()> {
             .then_with(|| a.serial.cmp(&b.serial))
     });
     snapshot.devices.dedup_by(|a, b| a.key() == b.key());
+    // SF publishes only confirmed online capture devices. Defensively keep
+    // an unexpected unavailable transport out of card/preview projections.
+    snapshot.devices.retain(Device::online);
     snapshot.scripts.retain(|s| valid_target(s));
     snapshot.scripts.sort();
     snapshot.scripts.dedup();
@@ -1152,7 +1188,7 @@ mod tests {
                         .push((path.to_string(), conditional));
                     let devices = r#"[{"serial":"phone","device_id":"physical-a","aliases":[],"state":"device","model":"Same","wireless":false}]"#;
                     let state = format!(
-                        r#"{{"devices":{devices},"scripts":["example_script"],"runs":[],"sessions":[{{"serial":"phone","device_id":"physical-a","session_id":"session-1","capture":{{"profile":"balanced","short_edge":960,"max_size":1706,"script_size_override":false,"max_fps":30,"bit_rate":4000000}},"script_active":false,"preview_profile":"eco","preview_mode":"five_seconds"}}],"script_catalog_available":{}}}"#,
+                        r#"{{"devices":{devices},"excluded_transports":{{"offline":1,"unauthorized":0,"unsupported":1,"checking":0,"unknown":0}},"scripts":["example_script"],"runs":[],"sessions":[{{"serial":"phone","device_id":"physical-a","session_id":"session-1","capture":{{"profile":"balanced","short_edge":960,"max_size":1706,"script_size_override":false,"max_fps":30,"bit_rate":4000000}},"script_active":false,"preview_profile":"eco","preview_mode":"five_seconds"}}],"script_catalog_available":{}}}"#,
                         !partial
                     );
                     let (status,body,extra)=match path{
@@ -1223,6 +1259,8 @@ mod tests {
         let (client, seen, task) = mock(false, false).await;
         let snapshot = client.snapshot().await.unwrap();
         assert_eq!(snapshot.devices.len(), 1);
+        assert_eq!(snapshot.excluded_transports.offline, 1);
+        assert_eq!(snapshot.excluded_transports.unsupported, 1);
         assert_eq!(
             snapshot.session(&snapshot.devices[0]).unwrap().session_id,
             "session-1"
@@ -1331,5 +1369,21 @@ mod tests {
         normalize_snapshot(&mut snapshot).unwrap();
         assert_eq!(snapshot.devices.len(), 2);
         assert_eq!(snapshot.devices[0].serial, "a-wifi");
+    }
+
+    #[test]
+    fn ignores_unavailable_records_and_summarizes_excluded_transports() {
+        let mut snapshot = Snapshot {
+            devices: serde_json::from_str(r#"[{"serial":"phone","device_id":"id-a","aliases":[],"state":"device","model":"Phone"},{"serial":"old","device_id":"id-b","aliases":[],"state":"offline","model":null},{"serial":"waiting","device_id":"id-c","aliases":[],"state":"unauthorized","model":null}]"#).unwrap(),
+            excluded_transports: ExcludedTransports { offline: 1, unauthorized: 1, unsupported: 1, checking: 2, unknown: 0 },
+            ..Default::default()
+        };
+        normalize_snapshot(&mut snapshot).unwrap();
+        assert_eq!(snapshot.devices.len(), 1);
+        assert_eq!(
+            snapshot.excluded_transports.summary(snapshot.devices.len()),
+            "可用设备：1 台\n其他 ADB 连接：待授权 1 · 离线 1 · 不支持 1 · 检查中 2"
+        );
+        assert_eq!(ExcludedTransports::default().summary(0), "可用设备：0 台");
     }
 }
